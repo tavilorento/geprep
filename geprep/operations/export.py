@@ -18,6 +18,7 @@ import tempfile
 import bpy
 from mathutils import Matrix
 
+
 class ExportBlockedError(ValueError):
     """The export was refused for a reason the user can fix.
 
@@ -431,11 +432,13 @@ def export_glb_job(
     tangents,
     overwrite,
 ):
-    """Export temporary copies, then return to the original scene."""
+    """Export temporary copies without changing the active scene."""
     check_export_mode(mode)
 
-    if context.window is None:
-        raise ExportBlockedError("Open a Blender window before exporting")
+    objects = list(objects)
+
+    if not objects:
+        raise ExportBlockedError("Select at least one mesh to export")
 
     for obj in objects:
         blocker = export_blocker(obj)
@@ -443,8 +446,6 @@ def export_glb_job(
         if blocker:
             raise ExportBlockedError(blocker)
 
-    original_scene = context.window.scene
-    original_layer = context.window.view_layer
     matrices = [
         (obj, Matrix.Scale(unit_scale, 4) @ obj.matrix_world.copy())
         for obj in objects
@@ -484,9 +485,7 @@ def export_glb_job(
             scene.collection.objects.link(duplicate)
             names[duplicate.name] = source.name
 
-        context.window.scene = scene
-        context.window.view_layer = scene.view_layers[0]
-        layer = context.window.view_layer
+        layer = scene.view_layers[0]
         layer.update()
 
         for duplicate in duplicates:
@@ -494,6 +493,7 @@ def export_glb_job(
             duplicate.select_set(True, view_layer=layer)
 
         layer.objects.active = duplicates[0]
+        layer.update()
 
         with tempfile.NamedTemporaryFile(
             dir=os.path.dirname(destination),
@@ -503,13 +503,20 @@ def export_glb_job(
         ) as file:
             temporary = file.name
 
-        result = bpy.ops.export_scene.gltf(
-            **gltf_export_arguments(
-                temporary,
-                materials=materials,
-                tangents=tangents,
+        with context.temp_override(
+            scene=scene,
+            view_layer=layer,
+            active_object=duplicates[0],
+            selected_objects=duplicates,
+            selected_editable_objects=duplicates,
+        ):
+            result = bpy.ops.export_scene.gltf(
+                **gltf_export_arguments(
+                    temporary,
+                    materials=materials,
+                    tangents=tangents,
+                )
             )
-        )
 
         if "FINISHED" not in result:
             raise RuntimeError("Blender didn't finish the GLB export")
@@ -521,9 +528,6 @@ def export_glb_job(
         return size
 
     finally:
-        context.window.scene = original_scene
-        context.window.view_layer = original_layer
-
         for duplicate in reversed(duplicates):
             bpy.data.objects.remove(duplicate, do_unlink=True)
 

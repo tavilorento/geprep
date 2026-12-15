@@ -7,6 +7,8 @@ add-on's modules with small stand-ins for `bpy` and `mathutils`.
     python tests/plain/_run_all.py         # all of them
     python tests/plain/origin_logic.py     # one
 
+`manifest_logic.py` covers manifest path normalization, `//` handling, cross-drive fallbacks, and JSON serialization. `unreal_bridge.py` covers the Unreal bridge path resolution and Blender executable discovery.
+
 ## `blender/` – run inside Blender
 Each file is one script wrapped in `exec("""...""")`. Install the add-on
 first, restart Blender after copying new files, then:
@@ -25,6 +27,9 @@ them afterwards.
 | `checker.py` | Checker preview material, density preset, restore |
 | `materials.py` | Material check, node groups, Mix/Separate colour tracing, slot removal |
 | `export.py` | Real GLB export: modes, names, unit scale, overwrite, tangents |
+| `export_headless.py` | GLB export with no window context, plus the normal windowed path |
+| `manifest.py` | `geprep.manifest.json` fields, paths, QC data, JSON serialization |
+| `batch_cli.py` | `geprep_batch.py` checks, safe fixes, manifests, and exit codes |
 | `origin.py` | Set Origin: all positions and depths, children, shape keys, refusals |
 
 Manual checks no script covers: Ctrl+Z after Remove Empty Slots and after

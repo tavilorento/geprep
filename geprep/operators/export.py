@@ -17,7 +17,9 @@ from ..operations.export import (
     plan_glb_files,
     summarize_notes,
 )
+from ..operations.manifest import build_manifest, write_manifest
 from ..operations.materials import inspect_object_materials
+from ..operations.qc import collect_qc
 
 
 def export_folder(settings):
@@ -63,6 +65,42 @@ def material_notes(settings, members):
     return notes
 
 
+def write_export_manifest(settings, objects, records, folder, unit_scale):
+    """Write geprep.manifest.json after the export finishes."""
+    objects = sorted(
+        objects,
+        key=lambda obj: (obj.name.casefold(), obj.name),
+    )
+    qc = collect_qc(
+        objects,
+        unit_scale=unit_scale,
+        mesh_distance=settings.mesh_distance,
+        uv_name=settings.uv_map_name,
+        uv_width=settings.uv_texture_width,
+        uv_height=settings.uv_texture_height,
+        uv_target=settings.uv_target_density,
+        uv_tolerance=settings.uv_tolerance,
+        material_max_size=settings.material_max_texture_size,
+    )
+    status = (
+        "FAILED"
+        if any(record["status"] == "FAILED" for record in records)
+        else qc["status"]
+    )
+    document = build_manifest(
+        blend_file=bpy.data.filepath,
+        export_folder=folder,
+        export_mode=settings.export_mode,
+        unit_scale=unit_scale,
+        objects=[obj.name for obj in objects],
+        files=records,
+        qc=qc["objects"],
+        status=status,
+    )
+
+    return write_manifest(folder, document)
+
+
 def run_glb_export(context, objects, folder, unit_scale):
     """Export `objects` and store the results.
 
@@ -79,11 +117,13 @@ def run_glb_export(context, objects, folder, unit_scale):
     results.clear()
     context.window_manager.geprep_ui.export_results_expanded = True
     counts = {"EXPORTED": 0, "SKIPPED": 0, "FAILED": 0}
+    records = []
 
     for destination, members in with_progress(context, jobs, minimum=1):
         entry = results.add()
         entry.filename = os.path.basename(destination)
         entry.filepath = destination
+        size = None
 
         try:
             if (
@@ -141,8 +181,20 @@ def run_glb_export(context, objects, folder, unit_scale):
             entry.message = str(error)
 
         counts[entry.status] += 1
+        records.append({
+            "path": destination,
+            "objects": [obj.name for obj in members],
+            "status": entry.status,
+            "message": entry.message,
+            "size": size if entry.status == "EXPORTED" else None,
+        })
 
-    return counts["EXPORTED"], counts["SKIPPED"], counts["FAILED"]
+    return (
+        counts["EXPORTED"],
+        counts["SKIPPED"],
+        counts["FAILED"],
+        records,
+    )
 
 
 class GEPREP_OT_export_glb(bpy.types.Operator):
@@ -192,17 +244,33 @@ class GEPREP_OT_export_glb(bpy.types.Operator):
             return {"CANCELLED"}
 
         context.view_layer.update()
-        exported, skipped, failed = run_glb_export(
+        exported, skipped, failed, records = run_glb_export(
             context,
             objects,
             folder,
             unit_scale,
         )
-
-        self.report(
-            {"WARNING"} if failed else {"INFO"},
+        message = (
             f"GLB export: {exported} exported, {skipped} skipped, "
-            f"{failed} failed",
+            f"{failed} failed"
         )
+        level = {"WARNING"} if failed else {"INFO"}
+
+        if settings.export_write_manifest:
+            try:
+                write_export_manifest(
+                    settings,
+                    objects,
+                    records,
+                    folder,
+                    unit_scale,
+                )
+            except Exception as error:
+                # The GLB files are already written; report the manifest.
+                traceback.print_exc()
+                message += f". The manifest was not written: {error}"
+                level = {"WARNING"}
+
+        self.report(level, message)
 
         return {"FINISHED"}

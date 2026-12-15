@@ -210,8 +210,23 @@ Writes the selected meshes to GLB (Y up, scene unit scale applied).
 | **Include Materials & Textures** | Writes materials and their images into the GLB |
 | **Include Tangents** | Writes tangents. Most engines calculate their own, so it only makes files bigger |
 | **Overwrite Existing Files** | Replaces files that already exist |
+| **Write Manifest** | Writes `geprep.manifest.json` into the export folder with paths and QC findings |
 
 File names are made safe for the file system. The report lists every written file with its path.
+
+With **Write Manifest** enabled, GEPrep also writes `geprep.manifest.json`. It records the blend file, the exported files, and compact QC results. `blend_file` is an absolute POSIX path. `blend_file_rel` is relative to the export folder when both paths are on the same drive. The QC section holds counts and summary values, plus the full material and texture messages. It never stores vertex or face index lists.
+
+An optional Unreal helper lives in `bridges/unreal/geprep_bridge.py`. It reads `geprep.manifest.json` and imports the exported GLBs into Unreal Editor.
+
+### Batch processing (headless)
+
+The repository includes `geprep_batch.py` for processing many files without the Blender UI. It stays outside the add-on package, so it is not included in the release zip.
+
+```bash
+blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-safe] [--manifest] [--allow-open-boundaries] [--fail-on-inspect]
+```
+
+It reads `.glb`, `.gltf`, `.fbx`, and `.blend` files. It writes one clean GLB per mesh object under the output folder and writes `qc_report.json` at the output root. Each input gets its own output subfolder named after the input file. `--fix-safe` removes loose geometry, recalculates normals, and removes empty material slots. `--allow-open-boundaries` keeps open edges from making an asset INSPECT. `--fail-on-inspect` returns exit code 1 for INSPECT results.
 
 ![The Export panel with folder, mode and file options](docs/images/export_panel.webp)
 

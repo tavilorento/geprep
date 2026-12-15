@@ -310,12 +310,14 @@ try:
                       materials=True, tangents=False, overwrite=False)
     raise AssertionError("no error")
 except ex.ExportBlockedError as error:
-    check("window" in str(error), "No window raises the expected-refusal error")
+    check("at least one" in str(error),
+          "An empty export is refused before any window is needed")
 try:
-    ex.export_glb_job(SimpleNamespace(window=object()), [fake_object(type="CURVE")], "x.glb",
+    ex.export_glb_job(SimpleNamespace(window=None), [fake_object(type="CURVE")], "x.glb",
                       "SEPARATE", 1.0, materials=True, tangents=False, overwrite=False)
     raise AssertionError("no error")
 except ex.ExportBlockedError as error:
-    check("not a mesh" in str(error), "A blocked object raises the expected-refusal error")
+    check("not a mesh" in str(error),
+          "A blocked object raises the expected-refusal error without a window")
 
 print("ALL EXPORT LOGIC TESTS PASSED")
