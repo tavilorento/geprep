@@ -157,6 +157,38 @@ with tempfile.TemporaryDirectory() as folder:
         "The command line resolves local files from the manifest folder",
     )
 
+    # ------------------------------------------------- path traversal
+    outside = root / "outside.glb"
+    outside.write_text("", encoding="utf-8")
+    hostile = {
+        "schema_version": 1,
+        "export_folder": str(exports),
+        "files": [
+            {"rel": "../outside.glb", "status": "EXPORTED"},
+            {"rel": "sub/../../outside.glb", "status": "EXPORTED"},
+            {"rel": "..\\outside.glb", "status": "EXPORTED"},
+            {"rel": str(outside), "status": "EXPORTED"},
+        ],
+    }
+    check(
+        bridge.resolve_glb_files(hostile, manifest_dir=exports) == [],
+        "Relative GLB paths that leave the export folder are ignored",
+    )
+    check(
+        bridge.resolve_inside(exports, "Cube.glb") == glb.resolve()
+        and bridge.resolve_inside(exports, "") is None
+        and bridge.resolve_inside(exports, None) is None,
+        "Plain relative GLB paths still resolve inside the folder",
+    )
+    check(
+        bridge.resolve_blend_file(
+            {"blend_file_rel": str(blend)},
+            manifest_dir=exports,
+        )
+        is None,
+        "An absolute blend_file_rel is refused",
+    )
+
     # ---------------------------------------------------------- Blender
     calls = []
 

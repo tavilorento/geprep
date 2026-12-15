@@ -268,13 +268,15 @@ def scan_inputs(input_root, out_root):
 
 
 def output_folder_for(path, input_root, out_root):
-    """Create the output folder that mirrors this input's relative path."""
-    relative = path.relative_to(input_root).with_suffix("")
+    """Create the output folder for one input.
 
-    if not relative.parts:
-        relative = Path(path.stem)
-
-    folder = out_root / relative
+    The folder keeps the input's relative location and is named after the
+    file and its format, so crate.blend and crate.glb never share a folder:
+    crate.blend -> crate_blend, crate.glb -> crate_glb.
+    """
+    relative = path.relative_to(input_root)
+    kind = path.suffix.casefold().lstrip(".")
+    folder = out_root / relative.parent / f"{path.stem}_{kind}"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 

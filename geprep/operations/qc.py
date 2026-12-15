@@ -7,7 +7,7 @@ Material and texture details keep their full messages and findings.
 
 import bpy
 
-from .manifest import json_safe
+from .manifest import json_safe, posix_text
 from .materials import inspect_object_materials, worst_status
 from .mesh import MESH_FINDINGS, inspect_base_mesh
 from .uv import UV_FINDINGS, inspect_uv_mesh
@@ -164,6 +164,28 @@ def inspect_uv_qc(
     }
 
 
+def posix_texture_paths(report):
+    """Return the material report with forward-slash texture file paths.
+
+    Copies the dictionaries it changes, so the shared image cache and the
+    report the UI reads stay untouched.
+    """
+    materials = []
+
+    for material in report.get("materials", ()):
+        if "textures" not in material:
+            materials.append(material)
+            continue
+
+        textures = [
+            {**texture, "filepath": posix_text(texture.get("filepath"))}
+            for texture in material["textures"]
+        ]
+        materials.append({**material, "textures": textures})
+
+    return {**report, "materials": materials}
+
+
 def inspect_materials_qc(
     obj,
     *,
@@ -185,12 +207,13 @@ def inspect_materials_qc(
         }
 
     try:
-        return inspect_object_materials(
+        report = inspect_object_materials(
             obj,
             image_cache=image_cache,
             max_size=max_size,
             image_names=image_names,
         )
+        return posix_texture_paths(report)
     except Exception as error:
         return {
             "status": "FAILED",

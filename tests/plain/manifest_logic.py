@@ -205,6 +205,25 @@ with tempfile.TemporaryDirectory() as folder:
         check("Unknown manifest status" in str(error),
               "An unknown manifest status is refused")
 
+    cleaned = manifest.json_safe(
+        {"a": float("nan"), "b": float("inf"), "c": -float("inf"), "d": 1.5}
+    )
+    check(
+        cleaned == {"a": None, "b": None, "c": None, "d": 1.5},
+        "NaN and infinity become null instead of breaking the JSON",
+    )
+    check(
+        json.loads(json.dumps(cleaned, allow_nan=False)) == cleaned,
+        "Cleaned non-finite floats serialize with allow_nan=False",
+    )
+    check(
+        manifest.posix_text("C:\\tex\\wood.png") == "C:/tex/wood.png"
+        and manifest.posix_text("//tex\\wood.png") == "//tex/wood.png"
+        and manifest.posix_text("") == ""
+        and manifest.posix_text(None) is None,
+        "Texture paths are written with forward slashes",
+    )
+
     try:
         manifest.json_safe(object())
         raise AssertionError("no error")

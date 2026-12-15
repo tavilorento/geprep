@@ -199,6 +199,8 @@ try:
         manifest_path = Path(entry["manifest"])
         check(manifest_path.is_file(),
               "The batch writes a manifest for a GLB input")
+        check(Path(entry["output_folder"]).name == "cube_glb",
+              "The output folder is named after the file and its format")
 
         with open(manifest_path, encoding="utf-8") as handle:
             manifest = json.load(handle)
@@ -228,7 +230,7 @@ try:
         check(len(entry["files"]) == 2
               and all(item["status"] == "EXPORTED" for item in entry["files"]),
               "Both blend objects are exported")
-        output_glbs = list((out_blend / "scene").glob("*.glb"))
+        output_glbs = list((out_blend / "scene_blend").glob("*.glb"))
         check(len(output_glbs) == 2,
               "The blend output folder holds two GLBs")
         fixes = {

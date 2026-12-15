@@ -8,6 +8,7 @@ otherwise treat the prefix as an ordinary folder name.
 """
 
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -47,6 +48,19 @@ def relative_posix(target, folder):
     return Path(relative).as_posix()
 
 
+def posix_text(path):
+    """Return a path string with forward slashes, or the value unchanged.
+
+    Path.as_posix() leaves backslashes alone on Linux and macOS, so a
+    Windows texture path read there would stay in Windows form. Empty and
+    non-string values are returned as they are.
+    """
+    if not isinstance(path, str) or not path:
+        return path
+
+    return path.replace("\\", "/")
+
+
 def json_safe(value):
     """Return value as plain JSON data.
 
@@ -67,7 +81,11 @@ def json_safe(value):
     if isinstance(value, (set, frozenset)):
         return [json_safe(item) for item in value]
 
-    if value is None or isinstance(value, (str, bool, int, float)):
+    if isinstance(value, float):
+        # NaN and infinity are not valid JSON, so they become null.
+        return value if math.isfinite(value) else None
+
+    if value is None or isinstance(value, (str, bool, int)):
         return value
 
     item = getattr(value, "item", None)

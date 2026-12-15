@@ -15,6 +15,10 @@ geprep_bridge.import_manifest(
 )
 ```
 
+## Requirements
+
+Unreal Engine's built-in glTF or Interchange import plugin must be enabled under Edit, Plugins, and the editor restarted, or the GLB import will fail.
+
 ## From a normal Python session
 
 The helper can inspect a manifest without Unreal.
@@ -25,4 +29,4 @@ python geprep_bridge.py path/to/geprep.manifest.json
 
 It prints the resolved blend file, the exported GLBs, and the newest Blender executable it can find. `get_default_blender_exe()` checks `PATH` first and then scans the usual install folders. Versions are compared as numeric tuples, so `5.10` is newer than `5.3`.
 
-Absolute manifest paths are tried first. If the original export folder is unavailable, as when a manifest is moved to another computer or operating system, relative paths are resolved from the folder that holds `geprep.manifest.json`.
+Absolute manifest paths are tried first. If the original export folder is unavailable, as when a manifest is moved to another computer or operating system, relative paths are resolved from the folder that holds `geprep.manifest.json`. Relative GLB paths that point outside that folder are ignored.

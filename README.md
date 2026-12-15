@@ -226,7 +226,7 @@ The repository includes `geprep_batch.py` for processing many files without the 
 blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-safe] [--manifest] [--allow-open-boundaries] [--fail-on-inspect]
 ```
 
-It reads `.glb`, `.gltf`, `.fbx`, and `.blend` files. It writes one clean GLB per mesh object under the output folder and writes `qc_report.json` at the output root. Each input gets its own output subfolder named after the input file. `--fix-safe` removes loose geometry, recalculates normals, and removes empty material slots. `--allow-open-boundaries` keeps open edges from making an asset INSPECT. `--fail-on-inspect` returns exit code 1 for INSPECT results.
+It reads `.glb`, `.gltf`, `.fbx`, and `.blend` files. It writes one clean GLB per mesh object under the output folder and writes `qc_report.json` at the output root. Each input gets its own output subfolder named after the input file and its format, so `crate.blend` writes to `crate_blend` and `crate.glb` writes to `crate_glb`. Folders inside the input folder are kept. `--fix-safe` removes loose geometry, recalculates normals, and removes empty material slots. `--allow-open-boundaries` keeps open edges from making an asset INSPECT. `--fail-on-inspect` returns exit code 1 for INSPECT results.
 
 ![The Export panel with folder, mode and file options](docs/images/export_panel.webp)
 

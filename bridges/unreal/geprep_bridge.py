@@ -65,6 +65,43 @@ def fallback_bases(manifest, manifest_dir):
     return bases
 
 
+def clean_relative(relative):
+    """Return a relative Path, or None for empty, absolute or non-text input.
+
+    Backslashes count as separators, so a manifest written on Windows reads
+    the same everywhere.
+    """
+    if not isinstance(relative, str) or not relative:
+        return None
+
+    path = Path(relative.replace("\\", "/"))
+
+    if path.is_absolute() or path.anchor:
+        return None
+
+    return path
+
+
+def resolve_inside(base, relative):
+    """Join relative onto base, or return None when it leaves base.
+
+    Used for exported files, which always live inside the export folder.
+    A manifest with ``..`` in a file path cannot reach other folders.
+    """
+    clean = clean_relative(relative)
+
+    if clean is None:
+        return None
+
+    root = Path(base).resolve()
+    candidate = (root / clean).resolve()
+
+    if candidate != root and root not in candidate.parents:
+        return None
+
+    return candidate
+
+
 def resolve_blend_file(manifest, manifest_dir=None):
     """Find the blend file, falling back to relative paths on local folders."""
     blend = manifest.get("blend_file")
@@ -75,11 +112,13 @@ def resolve_blend_file(manifest, manifest_dir=None):
         if path.is_file():
             return path.resolve()
 
-    relative = manifest.get("blend_file_rel")
+    # The blend file usually sits above the export folder, so this path
+    # may hold ``..`` on purpose. It is only reported, never imported.
+    relative = clean_relative(manifest.get("blend_file_rel"))
 
-    if relative:
+    if relative is not None:
         for base in fallback_bases(manifest, manifest_dir):
-            path = base / Path(relative)
+            path = base / relative
 
             if path.is_file():
                 return path.resolve()
@@ -107,9 +146,11 @@ def resolve_glb_files(manifest, manifest_dir=None):
         if entry.get("path"):
             candidates.append(Path(entry["path"]))
 
-        if entry.get("rel"):
-            for base in bases:
-                candidates.append(base / entry["rel"])
+        for base in bases:
+            inside = resolve_inside(base, entry.get("rel"))
+
+            if inside is not None:
+                candidates.append(inside)
 
         for candidate in candidates:
             if candidate.is_file():
