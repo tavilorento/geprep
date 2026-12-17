@@ -119,6 +119,33 @@ def read_report(folder):
         return json.load(handle)
 
 
+def read_result_line(stdout):
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    result_lines = [
+        line for line in lines
+        if line.startswith("GEPREP_RESULT ")
+    ]
+    check(len(result_lines) == 1,
+          "The batch prints one GEPREP_RESULT line")
+    wrote_index = next(
+        (
+            index for index, line in enumerate(lines)
+            if line.startswith("Wrote ")
+        ),
+        None,
+    )
+    check(
+        wrote_index is not None
+        and wrote_index + 1 < len(lines)
+        and lines[wrote_index + 1] == result_lines[0],
+        "The GEPREP_RESULT line is printed after the human summary",
+    )
+    prefix, payload = result_lines[0].split(" ", 1)
+    check(prefix == "GEPREP_RESULT",
+          "The result line has the GEPREP_RESULT prefix")
+    return json.loads(payload)
+
+
 CUBE_VERTS = [
     (-0.5, -0.5, -0.5), (0.5, -0.5, -0.5),
     (0.5, 0.5, -0.5), (-0.5, 0.5, -0.5),
@@ -191,6 +218,13 @@ try:
         entry = report["inputs"][0]
         check(report["summary"] == {"PASSED": 0, "INSPECT": 1, "FAILED": 0},
               "A split-vertex imported GLB is reported as INSPECT")
+        result_line = read_result_line(result.stdout)
+        check(result_line == {
+            "passed": 0,
+            "inspect": 1,
+            "failed": 0,
+            "report": (out_glb / "qc_report.json").resolve().as_posix(),
+        }, "The GEPREP_RESULT line parses and matches the report summary")
         check(entry["status"] == "INSPECT" and entry["files"],
               "The GLB entry is inspectable and has an exported file")
         check(entry["files"][0]["status"] == "EXPORTED"
@@ -266,6 +300,9 @@ try:
         check(report["summary"]["INSPECT"] == 1
               and report["inputs"][0]["status"] == "INSPECT",
               "The report keeps INSPECT separate from FAILED")
+        result_line = read_result_line(result.stdout)
+        check(result_line["inspect"] == 1 and result_line["failed"] == 0,
+              "The GEPREP_RESULT line is printed before the inspect exit")
 
     print("ALL BATCH CLI TESTS PASSED")
 

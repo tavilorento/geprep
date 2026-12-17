@@ -15,6 +15,7 @@ already registered in the running Blender session.
 """
 
 import argparse
+import json
 import sys
 import tempfile
 import traceback
@@ -567,6 +568,16 @@ def main():
         f"{summary['FAILED']} failed"
     )
     print(f"Wrote {report_path.resolve().as_posix()}")
+    result = {
+        "passed": summary["PASSED"],
+        "inspect": summary["INSPECT"],
+        "failed": summary["FAILED"],
+        "report": report_path.resolve().as_posix(),
+    }
+    print(
+        "GEPREP_RESULT "
+        + json.dumps(result, separators=(",", ":"))
+    )
 
     if summary["FAILED"] or (
         options.fail_on_inspect and summary["INSPECT"]

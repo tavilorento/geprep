@@ -26,6 +26,7 @@ Prepare game environment assets in Blender: rename, copy, clean up, check, fix a
   - [Export](#8-export)
 - [Preferences and updates](#preferences-and-updates)
 - [Reading the results](#reading-the-results)
+- [Scripts and agents](#scripts-and-agents)
 - [Folder structure](#folder-structure)
 - [Development](#development)
 - [Third-party code](#third-party-code)
@@ -226,7 +227,7 @@ The repository includes `geprep_batch.py` for processing many files without the 
 blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-safe] [--manifest] [--allow-open-boundaries] [--fail-on-inspect]
 ```
 
-It reads `.glb`, `.gltf`, `.fbx`, and `.blend` files. It writes one clean GLB per mesh object under the output folder and writes `qc_report.json` at the output root. Each input gets its own output subfolder named after the input file and its format, so `crate.blend` writes to `crate_blend` and `crate.glb` writes to `crate_glb`. Folders inside the input folder are kept. `--fix-safe` removes loose geometry, recalculates normals, and removes empty material slots. `--allow-open-boundaries` keeps open edges from making an asset INSPECT. `--fail-on-inspect` returns exit code 1 for INSPECT results.
+It reads `.glb`, `.gltf`, `.fbx`, and `.blend` files. It writes one clean GLB per mesh object under the output folder and writes `qc_report.json` at the output root. Each input gets its own output subfolder named after the input file and its format, so `crate.blend` writes to `crate_blend` and `crate.glb` writes to `crate_glb`. Folders inside the input folder are kept. `--fix-safe` removes loose geometry, recalculates normals, and removes empty material slots. `--allow-open-boundaries` keeps open edges from making an asset INSPECT. `--fail-on-inspect` returns exit code 1 for INSPECT results. See [Scripts and agents](#scripts-and-agents) for the report format, the final stdout line and exit codes.
 
 ![The Export panel with folder, mode and file options](docs/images/export_panel.webp)
 
@@ -257,6 +258,253 @@ Every report entry has a status:
 | ⚠ **Recovery Failed** | A change was interrupted and could not be undone automatically. Use Blender's Undo |
 
 Click the magnifier button on an entry to select that object and frame it in the viewport. Click the entry's name to open or close its details.
+
+---
+
+## Scripts and agents
+
+GEPrep writes two JSON files for scripts, CI and AI agents. Both use `schema_version` `1` and UTF-8 JSON with sorted keys.
+
+### Which file comes from where
+
+| File | Written by | When |
+|------|------------|------|
+| `qc_report.json` | `geprep_batch.py` only | Always at the `--out` folder root after a batch run scans at least one input. The Blender add-on never writes this file |
+| `geprep.manifest.json` | Export panel | When **Write Manifest** is ticked. Written into the export folder |
+| `geprep.manifest.json` | `geprep_batch.py` | When `--manifest` is passed. Written into each input's output subfolder |
+
+```bash
+blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-safe] [--manifest] [--allow-open-boundaries] [--fail-on-inspect]
+```
+
+| Flag | Effect |
+|------|--------|
+| `--input <folder>` | Required. Folder to scan for `.glb`, `.gltf`, `.fbx` and `.blend` files |
+| `--out <folder>` | Required. Output root for the clean GLBs, per-input subfolders and `qc_report.json`. Must be different from `--input` |
+| `--fix-safe` | Removes loose geometry, recalculates normals and removes empty material slots before QC and export. Adds the `fixes` records |
+| `--manifest` | Writes `geprep.manifest.json` for every input |
+| `--allow-open-boundaries` | Stops open boundary edges from counting as mesh findings |
+| `--fail-on-inspect` | Returns exit code 1 when any input is `INSPECT` |
+
+### Batch stdout
+
+The existing human lines are printed for each input, then the summary and the report path. The last line is always one machine-readable line:
+
+```text
+GEPREP_RESULT {"passed":1,"inspect":0,"failed":0,"report":"/work/out/qc_report.json"}
+```
+
+The prefix is exactly `GEPREP_RESULT `, followed by `json.dumps` output with the keys `passed`, `inspect`, `failed` and `report`. The counts match `summary` in the report, and `report` is the absolute POSIX path of `qc_report.json`. It is printed after the report is written and before the exit code is decided. It is not printed when a `BatchError` or an earlier error stops the run.
+
+### Batch exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | The run finished with no `FAILED` inputs. With `--fail-on-inspect`, there must also be no `INSPECT` inputs |
+| `1` | At least one input is `FAILED`, or `--fail-on-inspect` is set and at least one input is `INSPECT`. Also used for a `BatchError` (such as a missing input folder, the same input and output folder, no supported files, or a registration failure) and for an unexpected exception |
+
+A `BatchError` prints `BATCH STOPPED: <message>` then exits with code 1. Bad Blender arguments can make Blender return its own nonzero code before the script runs. Missing or invalid batch arguments stop in argparse with a usage error.
+
+### qc_report.json
+
+The top-level fields are:
+
+| Field | Holds |
+|-------|-------|
+| `schema_version` | `1` |
+| `input_folder` | Absolute POSIX path of the resolved `--input` folder |
+| `out_folder` | Absolute POSIX path of the resolved `--out` folder |
+| `options` | Booleans `fix_safe`, `manifest`, `allow_open_boundaries` and `fail_on_inspect` |
+| `summary` | Counts of inputs with status `PASSED`, `INSPECT` and `FAILED` |
+| `inputs` | One entry per supported input file, in sorted relative path order |
+
+Each entry in `inputs` has these fields:
+
+| Field | Holds |
+|-------|-------|
+| `source` | Absolute POSIX path of the input file |
+| `source_rel` | Path relative to the input folder, with forward slashes |
+| `kind` | Lowercase extension without the dot: `glb`, `gltf`, `fbx` or `blend` |
+| `status` | `PASSED`, `INSPECT` or `FAILED` |
+| `message` | Reason text, or `""` when the input passed |
+| `unit_scale` | Scene unit scale, or `null` when the input failed before the scene was read |
+| `output_folder` | Absolute POSIX path of the per-input output folder, or `null` |
+| `manifest` | Absolute POSIX path of `geprep.manifest.json`, or `null` |
+| `files` | File records with `path`, `objects`, `status`, `message` and `size` |
+| `fixes` | Object name mapped to a list of fix records. `{}` when `--fix-safe` was not passed |
+| `qc` | Object name mapped to the object QC result, with the same shape as in the manifest |
+
+A fix record has `fix` (`remove_loose`, `recalculate_normals` or `remove_empty_material_slots`), `status` and `message`. A file record has `path` (absolute POSIX path), `objects` (object names), `status`, `message` and `size` (bytes, or `null` unless `EXPORTED`).
+
+| Kind | Status | Meaning |
+|------|--------|---------|
+| Input | `PASSED` | Every object passed mesh, UV and material QC, every file was exported, and no safe fix was skipped |
+| Input | `INSPECT` | QC found something or a safe fix was skipped. Nothing failed |
+| Input | `FAILED` | The file could not be imported or processed, no mesh objects were found, a fix or export failed, or the manifest could not be written |
+| File | `EXPORTED` | The GLB was written |
+| File | `FAILED` | The export was blocked or raised an error, or a safe fix failed so the object was not exported |
+| File | `SKIPPED` | The file already existed and Overwrite Existing Files was off. Only the add-on export writes this. The batch always overwrites and writes only `EXPORTED` or `FAILED` |
+| Fix | `CHANGED` | The fix changed the mesh or material slots |
+| Fix | `UNCHANGED` | The fix ran and found nothing to change |
+| Fix | `SKIPPED` | The fix was not applicable or not safe to run. The message says why. This makes the input `INSPECT` |
+| Fix | `FAILED` | The fix raised an error. The object is not exported and the input is `FAILED` |
+
+Example, trimmed to the important fields:
+
+```json
+{
+  "schema_version": 1,
+  "input_folder": "/work/in",
+  "out_folder": "/work/out",
+  "options": {
+    "fix_safe": true,
+    "manifest": true,
+    "allow_open_boundaries": false,
+    "fail_on_inspect": false
+  },
+  "summary": {"PASSED": 1, "INSPECT": 0, "FAILED": 0},
+  "inputs": [
+    {
+      "source": "/work/in/crate.glb",
+      "source_rel": "crate.glb",
+      "kind": "glb",
+      "status": "PASSED",
+      "message": "",
+      "unit_scale": 1.0,
+      "output_folder": "/work/out/crate_glb",
+      "manifest": "/work/out/crate_glb/geprep.manifest.json",
+      "files": [
+        {
+          "path": "/work/out/crate_glb/crate.glb",
+          "objects": ["crate"],
+          "status": "EXPORTED",
+          "message": "",
+          "size": 3456
+        }
+      ],
+      "fixes": {
+        "crate": [
+          {
+            "fix": "remove_loose",
+            "status": "UNCHANGED",
+            "message": "No loose geometry"
+          }
+        ]
+      },
+      "qc": {
+        "crate": {
+          "status": "PASSED",
+          "mesh": {"status": "PASSED", "message": "", "findings": {"ngons": 0}},
+          "uv": {"status": "PASSED", "message": "", "findings": {"overlap": 0}},
+          "materials": {"status": "PASSED", "message": "", "material_count": 1}
+        }
+      }
+    }
+  ]
+}
+```
+
+### geprep.manifest.json
+
+The top-level fields are:
+
+| Field | Holds |
+|-------|-------|
+| `schema_version` | `1` |
+| `blend_file` | Absolute POSIX path of the Blender file, or `null` for an unsaved project or an imported non-blend input |
+| `blend_file_rel` | Path relative to `export_folder`, which may include `..`. `null` when there is no blend file or the paths are on different drives |
+| `export_folder` | Absolute POSIX path of the export folder |
+| `export_mode` | `SEPARATE`, `ASSET_PACK` or `SCENE`. The batch always writes `SEPARATE` |
+| `unit_scale` | Scene unit scale used for the export |
+| `objects` | Names of the exported objects |
+| `files` | File records with `path`, `rel`, `objects`, `status`, `message` and `size` |
+| `qc` | Object name mapped to the object QC result |
+| `status` | `PASSED`, `INSPECT` or `FAILED` |
+
+In `files`, `path` is absolute, `rel` is relative to `export_folder` or `null` when a relative path cannot be made, and `status` is `EXPORTED`, `SKIPPED` or `FAILED`. `size` is bytes, or `null` unless `EXPORTED`.
+
+All path strings use forward slashes, including Windows paths and texture file paths. The manifest removes raw Blender `material` and `image` references. Any `NaN`, `infinity` or `-infinity` float is written as `null` so the file stays valid JSON.
+
+`qc` maps each object name to a result with `status`, `mesh`, `uv` and `materials`. The object status is the worst of the three, in the order `FAILED`, `INSPECT`, `PASSED`. Each section has `status` and `message`.
+
+- `mesh` has `totals` (`vertices`, `edges`, `faces`, `triangles`), `findings` counts and `parameters` (`distance`, `unit_scale`, `allow_open_boundaries`). The `findings` keys are `ngons`, `loose_vertices`, `loose_edges`, `nearby_vertices`, `short_edges`, `small_faces`, `boundaries`, `nonmanifold_edges`, `nonmanifold_vertices` and `winding`. It is `INSPECT` when any significant count is nonzero or the mesh is empty, `PASSED` when all counts are zero, and `FAILED` when the check raises.
+- `uv` has `uv_name`, `density`, `minimum_density`, `maximum_density`, `coverage`, `island_count`, `mismatched_islands`, `unmeasurable_islands`, `findings` counts and `parameters` (`uv_name`, `width`, `height`, `target`, `tolerance`, `unit_scale`). The `findings` keys are `density`, `outside_tile`, `overlap`, `collapsed_uv`, `degenerate_mesh`, `mirrored` and `unmeasurable`. It is `INSPECT` when any count is nonzero, `PASSED` when all are zero, and `FAILED` when the check raises.
+- `materials` has `material_count`, `image_count`, `empty_slots` and a `materials` list. Each material has `slot`, `link`, `name`, `status`, `message` and `textures`. Each texture has `name`, `status`, `message`, `node_path`, `node_chain`, `width`, `height`, `color_space`, `storage`, `filepath` and `failures` (a list of failed messages). Material status is the worst of its entries, plus notes for no slots, missing slots or enabled modifiers. A checker preview or a raised check returns `INSPECT` or `FAILED` with zero counts and an empty list.
+
+The mesh and UV findings are counts, not element lists.
+
+Example, trimmed to the important fields:
+
+```json
+{
+  "schema_version": 1,
+  "blend_file": "/work/out/scene.blend",
+  "blend_file_rel": "../scene.blend",
+  "export_folder": "/work/out/scene_blend",
+  "export_mode": "SEPARATE",
+  "unit_scale": 1.0,
+  "objects": ["crate"],
+  "files": [
+    {
+      "path": "/work/out/scene_blend/crate.glb",
+      "rel": "crate.glb",
+      "objects": ["crate"],
+      "status": "EXPORTED",
+      "message": "",
+      "size": 3456
+    }
+  ],
+  "qc": {
+    "crate": {
+      "status": "PASSED",
+      "mesh": {
+        "status": "PASSED",
+        "message": "",
+        "totals": {"vertices": 8, "edges": 12, "faces": 6, "triangles": 12},
+        "findings": {"ngons": 0, "loose_vertices": 0},
+        "parameters": {
+          "distance": 0.0001,
+          "unit_scale": 1.0,
+          "allow_open_boundaries": false
+        }
+      },
+      "uv": {
+        "status": "PASSED",
+        "message": "",
+        "uv_name": "UVMap",
+        "density": 512.0,
+        "findings": {"density": 0, "overlap": 0}
+      },
+      "materials": {
+        "status": "PASSED",
+        "message": "",
+        "material_count": 1,
+        "image_count": 1,
+        "empty_slots": 0,
+        "materials": [
+          {
+            "slot": 1,
+            "link": "DATA",
+            "name": "CrateMat",
+            "status": "PASSED",
+            "message": "",
+            "textures": [
+              {
+                "name": "crate.png",
+                "status": "PASSED",
+                "message": "",
+                "filepath": "C:/assets/crate.png",
+                "failures": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "status": "PASSED"
+}
+```
 
 ---
 
