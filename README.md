@@ -521,18 +521,25 @@ geprep/                      the add-on (this is what ends up in the zip)
 ├── addon_updater_ops.py     updater operators and UI (vendored)
 │
 ├── settings/                data stored in the .blend file (property groups)
+│   ├── __init__.py          re-exports the property groups and registers them
 │   ├── scene.py             the main `scene.geprep` settings and every option
 │   ├── ui_state.py          expand / collapse state of the panels (not saved)
-│   └── prepare.py, mesh.py, uv.py, materials.py, checker.py, ...   result records
+│   └── prepare.py, mesh.py, uv.py, materials.py, checker.py,
+│       naming.py, modifiers.py, export.py   result records
 │
 ├── operations/              the real work, as plain functions. No UI code
 │   ├── naming.py, prepare.py, modifiers.py, mesh.py
 │   ├── uv.py, uv_overlap.py, uv_orientation.py
 │   ├── checker.py, direction_checker_pixels.py
-│   └── materials.py, origin.py, export.py
+│   ├── materials.py, origin.py, export.py
+│   └── manifest.py, qc.py   export manifest and compact QC collection
 │
 ├── operators/               Blender operators (buttons). Thin: read settings,
 │                            call operations/, store the report
+│   ├── naming.py, prepare.py, modifiers.py, mesh.py, uv.py
+│   ├── materials.py, origin.py, export.py, checker.py
+│   ├── uv_orientation.py    UV orientation actions
+│   └── navigation.py, ui.py   editor jumps and result toggles
 │
 ├── ui/                      sidebar panels and result drawing
 │   ├── common.py            shared widgets (action buttons, collapsible boxes)
@@ -541,8 +548,47 @@ geprep/                      the add-on (this is what ends up in the zip)
 │
 ├── helpers/                 small shared utilities (object lookups, progress,
 │                            finding or opening editors, finding nodes again)
+│   ├── editors.py           finds or opens an editor and frames its view
+│   ├── node_chain.py        encodes and resolves node paths for Show Node
+│   ├── objects.py           selected object lookup and material link helpers
+│   └── progress.py          progress feedback for long operator loops
 ├── resources/icons/         icons used by the add-on
 └── vendor/humanize/         third-party library (see below)
+
+geprep_batch.py              headless checks and clean GLB exports for many files
+build.py                     tests, builds the zip, installs it into a temporary
+                             Blender profile and runs the Blender tests
+bridges/
+└── unreal/
+    ├── geprep_bridge.py     reads geprep.manifest.json and imports GLBs into Unreal
+    └── README.md            Unreal bridge usage and requirements
+tests/
+├── README.md                how to run the plain and Blender tests
+├── plain/                   tests that run without Blender
+│   ├── _run_all.py          runs every plain-Python test
+│   ├── direction_checker_pixels.py   direction checker pixel tests
+│   ├── export_logic.py      export planning and naming tests
+│   ├── manifest_logic.py    manifest paths and JSON safety tests
+│   ├── materials_logic.py   material checks and slot removal tests
+│   ├── node_chain.py        node lookup from saved names tests
+│   ├── origin_logic.py      origin math and refusal tests
+│   ├── progress_logic.py    progress reporting helper tests
+│   ├── unreal_bridge.py     Unreal bridge path resolution tests
+│   ├── uv_orientation_math.py   UV orientation math and island planning tests
+│   └── uv_overlap.py        UV overlap and coverage tests
+└── blender/                 tests that run inside Blender
+    ├── _run_in_blender.py   runs one Blender test and records the result
+    ├── batch_cli.py         batch checks, safe fixes, manifests and exit codes
+    ├── checker.py           checker preview materials and UV density presets
+    ├── export.py            real GLB export modes, names and options
+    ├── export_headless.py   GLB export without a window context
+    ├── lifecycle.py         disabling and re-enabling the add-on
+    ├── lifecycle_properties.py   add-on properties are removed and restored
+    ├── manifest.py          manifest fields, paths and QC data
+    ├── materials.py         material checks, node groups and slot removal
+    ├── origin.py            Set Origin positions, depths and refusals
+    └── uv_findings.py       UV overlap, coverage and mirrored islands
+docs/images/                 README screenshots and GIFs
 ```
 
 How the layers fit together, using **Check Mesh** as an example:
