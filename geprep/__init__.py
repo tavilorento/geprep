@@ -3,7 +3,7 @@
 bl_info = {
     "name": "GEPrep",
     "author": "ziazarenda",
-    "version": (1, 0, 4),
+    "version": (1, 1, 0),
     "blender": (5, 2, 0),
     "location": "View3D > Sidebar > GEPrep",
     "description": "Prepare game environment assets",
