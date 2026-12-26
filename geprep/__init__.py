@@ -2,7 +2,7 @@
 
 bl_info = {
     "name": "GEPrep",
-    "author": "ziazarenda",
+    "author": "tavilorento",
     "version": (1, 1, 0),
     "blender": (5, 2, 0),
     "location": "View3D > Sidebar > GEPrep",
