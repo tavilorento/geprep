@@ -295,7 +295,7 @@ Keeping the operations free of UI code is what makes them easy to test.
 
 ## Development
 
-The repository root also holds the build and test tooling taken from the shared [blender-addon-kit](https://github.com/ziazarenda/blender-addon-kit):
+The repository root also holds the build and test tooling taken from the shared [blender-addon-kit](https://github.com/tavilorento/blender-addon-kit):
 
 ```text
 build.py        runs the tests, builds the zip, installs it into a temporary
@@ -314,7 +314,7 @@ uv run python build.py     # tests + build, result in dist/
 ## Third-party code
 
 - **humanize**: MIT licence, in `geprep/vendor/humanize/`.
-- **Blender Addon Updater** (GPL v2 or later) and **auto_load** (MIT, from [blender_vscode](https://github.com/JacquesLucke/blender_vscode) by Jacques Lucke) come from [blender-addon-kit](https://github.com/ziazarenda/blender-addon-kit). Their notices are in the file headers.
+- **Blender Addon Updater** (GPL v2 or later) and **auto_load** (MIT, from [blender_vscode](https://github.com/JacquesLucke/blender_vscode) by Jacques Lucke) come from [blender-addon-kit](https://github.com/tavilorento/blender-addon-kit). Their notices are in the file headers.
 
 ---
 
