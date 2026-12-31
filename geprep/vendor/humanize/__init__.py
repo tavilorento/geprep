@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-# Locale activation requires external locale data, which is not vendored here.
 from .filesize import naturalsize
 from .i18n import activate, deactivate, decimal_separator, thousands_separator
 from .number import (

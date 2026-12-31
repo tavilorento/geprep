@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-# Locale activation requires external locale data, which is not vendored here.
 from math import log
 
 from .i18n import _gettext as _
