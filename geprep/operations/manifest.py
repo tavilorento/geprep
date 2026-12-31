@@ -7,9 +7,11 @@ comparison, because ``Path.resolve()`` and ``os.path.relpath()`` would
 otherwise treat the prefix as an ordinary folder name.
 """
 
+import contextlib
 import json
 import math
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -161,8 +163,26 @@ def build_manifest(
     }
 
 
+def _umask_default_mode():
+    current_umask = os.umask(0)
+    os.umask(current_umask)
+    return 0o666 & ~current_umask
+
+
+def _write_mode(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return _umask_default_mode()
+
+    if stat.S_ISREG(info.st_mode):
+        return stat.S_IMODE(info.st_mode)
+
+    return _umask_default_mode()
+
+
 def write_json(path, document):
-    """Write JSON through a temporary file, then replace the target."""
+    """Write JSON through a temporary file, then replace the target atomically."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(
@@ -187,13 +207,15 @@ def write_json(path, document):
             temporary = Path(handle.name)
             handle.write(text)
 
+        os.chmod(temporary, _write_mode(path))
         os.replace(temporary, path)
         temporary = None
         return path
 
     finally:
-        if temporary is not None and temporary.exists():
-            temporary.unlink()
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 def write_manifest(folder, document):

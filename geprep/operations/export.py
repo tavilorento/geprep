@@ -7,12 +7,15 @@ differently from the originals, so the names are written back into the
 finished file.
 """
 
+import contextlib
+import errno
 import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import stat
 import struct
 import tempfile
 from pathlib import Path
@@ -284,19 +287,60 @@ def prepare_glb_names(path, names):
 
     finally:
         if replacement is not None:
-            os.unlink(replacement)
+            with contextlib.suppress(OSError):
+                os.unlink(replacement)
+
+
+_NO_HARDLINK_ERRNOS = {
+    errno.EPERM,
+    errno.ENOTSUP,
+    errno.EOPNOTSUPP,
+    errno.ENOSYS,
+    errno.EXDEV,
+}
+
+
+def _umask_default_mode():
+    current_umask = os.umask(0)
+    os.umask(current_umask)
+    return 0o666 & ~current_umask
+
+
+def _publish_mode(destination):
+    try:
+        info = os.lstat(destination)
+    except OSError:
+        return _umask_default_mode()
+
+    if stat.S_ISREG(info.st_mode):
+        return stat.S_IMODE(info.st_mode)
+
+    return _umask_default_mode()
 
 
 def publish_glb(temporary, destination, overwrite):
     """Save the finished export. Replace an existing file only when allowed.
 
-    Without `overwrite` the file is created exclusively, so an existing
-    file is never replaced even if it appears while exporting.
+    Without `overwrite` the file is published atomically via a hard link
+    (never replacing an existing file). Permissions match the umask or an
+    existing regular target instead of NamedTemporaryFile's 0600.
     """
+    os.chmod(temporary, _publish_mode(destination))
+
     if overwrite:
         os.replace(temporary, destination)
         return
 
+    try:
+        os.link(temporary, destination)
+        return
+    except FileExistsError:
+        raise
+    except OSError as error:
+        if error.errno not in _NO_HARDLINK_ERRNOS:
+            raise
+
+    # Filesystem without hard-link support: exclusive copy (never overwrites).
     created = False
 
     try:
@@ -304,9 +348,12 @@ def publish_glb(temporary, destination, overwrite):
             with open(destination, "xb") as output:
                 created = True
                 shutil.copyfileobj(source, output)
+
+        os.chmod(destination, _umask_default_mode())
     except Exception:
         if created:
-            os.unlink(destination)
+            with contextlib.suppress(OSError):
+                os.unlink(destination)
 
         raise
 
@@ -591,5 +638,6 @@ def export_glb_job(
         if scene is not None:
             bpy.data.scenes.remove(scene)
 
-        if temporary is not None and os.path.exists(temporary):
-            os.unlink(temporary)
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)

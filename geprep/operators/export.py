@@ -20,14 +20,16 @@ from ..operations.export import (
 from ..operations.manifest import build_manifest, write_manifest
 from ..operations.materials import inspect_object_materials
 from ..operations.qc import collect_qc
+from ..preferences import preferred_export_folder
 
 
-def export_folder(settings):
+def export_folder(settings, context=None):
     """Return the absolute export folder, creating it if needed.
 
-    Raises ValueError with a message for the user when it cannot be used.
+    Falls back to the preference Default Export Folder when the scene's
+    folder is empty. Raises ValueError when neither can be used.
     """
-    raw = settings.export_folder.strip()
+    raw = settings.export_folder.strip() or preferred_export_folder(context)
 
     if not raw:
         raise ValueError("Choose an export folder")
@@ -238,7 +240,7 @@ class GEPREP_OT_export_glb(bpy.types.Operator):
 
         try:
             unit_scale = export_unit_scale(context.scene)
-            folder = export_folder(settings)
+            folder = export_folder(settings, context=context)
         except ValueError as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}

@@ -4,6 +4,7 @@ from ..helpers.objects import has_selected_mesh, selected_meshes
 from ..operations.origin import (
     ORIGIN_DEPTHS,
     ORIGIN_POSITIONS,
+    OriginRecoveryError,
     all_origin_problems,
     move_mesh_origins,
     origin_targets,
@@ -64,6 +65,9 @@ class GEPREP_OT_set_origin(bpy.types.Operator):
                 context.scene.cursor.location.copy(),
             )
             move_mesh_origins(context, targets)
+        except OriginRecoveryError as error:
+            self.report({"ERROR"}, f"INCOMPLETE: {error}")
+            return {"FINISHED"}
         except Exception as error:
             self.report({"ERROR"}, f"Couldn't set origins: {error}")
             return {"CANCELLED"}

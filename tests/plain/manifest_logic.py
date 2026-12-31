@@ -231,4 +231,29 @@ with tempfile.TemporaryDirectory() as folder:
         check("Cannot write" in str(error),
               "An unexpected Blender object is refused instead of serialized")
 
+# ---------------------------------------------------- write_json permissions
+import stat as _stat
+
+with tempfile.TemporaryDirectory() as folder:
+    target = Path(folder) / "report.json"
+    old_umask = os.umask(0o022)
+    try:
+        manifest.write_json(target, {"version": 1})
+        new_mode = _stat.S_IMODE(os.stat(target).st_mode)
+    finally:
+        os.umask(old_umask)
+
+    check(
+        new_mode == 0o644,
+        f"write_json creates new JSON with umask 0644 instead of 0600 ({oct(new_mode)})",
+    )
+
+    os.chmod(target, 0o640)
+    manifest.write_json(target, {"version": 2})
+    check(
+        _stat.S_IMODE(os.stat(target).st_mode) == 0o640
+        and json.loads(target.read_text(encoding="utf-8")) == {"version": 2},
+        "write_json preserves an existing file's permissions on replace",
+    )
+
 print("ALL MANIFEST LOGIC TESTS PASSED")

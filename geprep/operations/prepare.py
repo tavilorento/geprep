@@ -164,10 +164,12 @@ def create_prepare_copies(
                         if material is None:
                             continue
 
-                        if material not in materials:
-                            materials[material] = material.copy()
+                        key = (source, material)
 
-                        slot.material = materials[material]
+                        if key not in materials:
+                            materials[key] = material.copy()
+
+                        slot.material = materials[key]
 
             requested_name = planned_names[source]
             duplicate.name = requested_name

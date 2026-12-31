@@ -7,6 +7,7 @@ into the result properties, the same way inspect_uv_mesh() does.
 import os
 import re
 from array import array
+from pathlib import Path
 
 import bpy
 
@@ -90,7 +91,27 @@ def duplicate_image_base(name, image_names):
     return ""
 
 
-def inspect_material_image(image, *, max_size, image_names):
+def _report_image_path(path, path_root):
+    """Return a relative path inside path_root, or omit host paths outside it."""
+    if path_root is None:
+        return path
+
+    if not path:
+        return ""
+
+    try:
+        root = Path(path_root).resolve()
+        resolved = Path(path).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return ""
+
+    if root not in resolved.parents:
+        return ""
+
+    return resolved.relative_to(root).as_posix()
+
+
+def inspect_material_image(image, *, max_size, image_names, path_root=None):
     """Check an image's file, size and name. Return a plain dict."""
     issues = []
     packed = bool(image.packed_file or image.packed_files)
@@ -101,6 +122,7 @@ def inspect_material_image(image, *, max_size, image_names):
         if filepath
         else ""
     )
+    report_path = _report_image_path(path, path_root)
     width, height = image.size
     storage = "Packed" if packed else "External file"
     file_problem = False
@@ -120,7 +142,12 @@ def inspect_material_image(image, *, max_size, image_names):
                 issues.append(("FAILED", "The image has no file path"))
                 file_problem = True
             elif not os.path.isfile(path):
-                issues.append(("FAILED", f"Image file not found: {path}"))
+                shown = (
+                    f"Image file not found: {report_path}"
+                    if report_path
+                    else "Image file not found (external path omitted)"
+                )
+                issues.append(("FAILED", shown))
                 file_problem = True
 
     else:
@@ -173,7 +200,7 @@ def inspect_material_image(image, *, max_size, image_names):
         width=width,
         height=height,
         storage=storage,
-        filepath=path,
+        filepath=report_path,
         color_space=image.colorspace_settings.name,
     )
 
@@ -485,6 +512,7 @@ def inspect_texture_node(
     image_cache,
     max_size,
     image_names,
+    path_root=None,
 ):
     """Check one image texture node. Return a plain dict."""
     image = node.image
@@ -510,6 +538,7 @@ def inspect_texture_node(
             image,
             max_size=max_size,
             image_names=image_names,
+            path_root=path_root,
         )
 
     details = image_cache[image]
@@ -574,7 +603,7 @@ def normal_map_issues(obj, node, path):
     return []
 
 
-def inspect_material(obj, material, *, image_cache, max_size, image_names):
+def inspect_material(obj, material, *, image_cache, max_size, image_names, path_root=None):
     """Check one material's node tree. Return (status, message, textures)."""
     if material.node_tree is None:
         return (
@@ -624,6 +653,7 @@ def inspect_material(obj, material, *, image_cache, max_size, image_names):
                     image_cache=image_cache,
                     max_size=max_size,
                     image_names=image_names,
+                    path_root=path_root,
                 )
             )
 
@@ -658,6 +688,7 @@ def inspect_object_materials(
     image_cache,
     max_size=DEFAULT_MAX_TEXTURE_SIZE,
     image_names=frozenset(),
+    path_root=None,
 ):
     """Check one mesh object's materials. Return a plain dict."""
     mesh = obj.data
@@ -712,6 +743,7 @@ def inspect_object_materials(
                 image_cache=image_cache,
                 max_size=max_size,
                 image_names=image_names,
+                path_root=path_root,
             )
             issues.append((status, message))
             entry["textures"] = textures

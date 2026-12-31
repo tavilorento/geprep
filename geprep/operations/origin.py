@@ -202,13 +202,19 @@ def origin_targets(objects, position, depth, cursor):
     ]
 
 
+class OriginRecoveryError(RuntimeError):
+    """Origin changes failed and rollback could not finish. Use Undo."""
+
+
 def move_mesh_origins(context, targets):
     """Move origins without moving the meshes or their children.
 
     `targets` is a list of (object, point in local space). The meshes are
     shifted the opposite way and the objects move by the same amount, so
     nothing changes in the scene. Children get a matching parent inverse.
-    Everything is restored when something fails.
+    Everything is restored when something fails; if rollback itself fails,
+    every remaining rollback step is still attempted before raising
+    OriginRecoveryError.
     """
     records = []
     child_inverses = {}
@@ -242,20 +248,47 @@ def move_mesh_origins(context, targets):
 
         context.view_layer.update()
 
-    except Exception:
+    except Exception as original_error:
+        recovery_errors = []
+
         for record in reversed(records):
             obj = record["obj"]
-            obj.location = record["location"]
+
+            try:
+                obj.location = record["location"]
+            except Exception as error:
+                recovery_errors.append(f"location of {obj.name}: {error}")
 
             if record["shifted"]:
-                obj.data.transform(
-                    Matrix.Translation(record["point"]),
-                    shape_keys=True,
-                )
-                obj.data.update()
+                try:
+                    obj.data.transform(
+                        Matrix.Translation(record["point"]),
+                        shape_keys=True,
+                    )
+                    obj.data.update()
+                except Exception as error:
+                    recovery_errors.append(f"mesh of {obj.name}: {error}")
 
         for child, inverse in child_inverses.items():
-            child.matrix_parent_inverse = inverse
+            try:
+                child.matrix_parent_inverse = inverse
+            except Exception as error:
+                recovery_errors.append(
+                    f"parent inverse of {child.name}: {error}"
+                )
 
-        context.view_layer.update()
+        try:
+            context.view_layer.update()
+        except Exception as error:
+            recovery_errors.append(f"view layer update: {error}")
+
+        if recovery_errors:
+            raise OriginRecoveryError(
+                "Origin change failed ("
+                + str(original_error)
+                + ") and recovery was incomplete ("
+                + "; ".join(recovery_errors)
+                + "). Use Undo"
+            ) from original_error
+
         raise

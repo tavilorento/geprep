@@ -37,18 +37,13 @@ def read_uv_map(mesh, name=""):
         if layer is None:
             raise ValueError("This mesh has no active UV map")
 
-    coordinates = [
-        tuple(loop.uv)
-        for loop in layer.data
-    ]
+    flat = np.empty(len(layer.data) * 2, dtype=np.float64)
+    layer.data.foreach_get("uv", flat)
 
-    if any(
-        not all(math.isfinite(value) for value in coordinate)
-        for coordinate in coordinates
-    ):
+    if not np.all(np.isfinite(flat)):
         raise ValueError("The UV map contains invalid coordinates")
 
-    return layer.name, coordinates
+    return layer.name, flat.reshape(-1, 2)
 
 
 def signed_uv_triangle_area(a, b, c):
@@ -112,14 +107,38 @@ def find_uv_islands(mesh, coordinates, *, epsilon=0.000001):
                 (polygon.index, a, b)
             )
 
+    # Quantized endpoint pairs map to one representative face per bucket.
+    # A round() bucket is at most `epsilon` wide, so all entries sharing a
+    # bucket satisfy the epsilon comparison without O(k^2) pair scanning.
+    buckets = {}
+    inverse_epsilon = 1.0 / epsilon if epsilon > 0 else 0.0
+
     for adjacent in sides:
-        for index, (face_a, start_a, end_a) in enumerate(adjacent):
-            for face_b, start_b, end_b in adjacent[index + 1:]:
-                if (
-                    matches(start_a, start_b)
-                    and matches(end_a, end_b)
-                ):
-                    join(face_a, face_b)
+        for face_index, start_a, end_a in adjacent:
+            if epsilon > 0:
+                key = (
+                    round(start_a[0] * inverse_epsilon),
+                    round(start_a[1] * inverse_epsilon),
+                    round(end_a[0] * inverse_epsilon),
+                    round(end_a[1] * inverse_epsilon),
+                )
+            else:
+                key = (start_a[0], start_a[1], end_a[0], end_a[1])
+
+            representative = buckets.get(key)
+
+            if representative is None:
+                buckets[key] = (face_index, start_a, end_a)
+                continue
+
+            rep_face, rep_a, rep_b = representative
+
+            if (
+                root(rep_face) != root(face_index)
+                and matches(start_a, rep_a)
+                and matches(end_a, rep_b)
+            ):
+                join(face_index, rep_face)
 
     islands = {}
 
@@ -139,6 +158,7 @@ def measure_uv_density(
     uv_name="",
     width=2048,
     height=2048,
+    uv_data=None,
 ):
     """Measure area-based texel density in pixels per metre."""
     if not math.isfinite(unit_scale) or unit_scale <= 0:
@@ -154,7 +174,9 @@ def measure_uv_density(
     ):
         raise ValueError("Texture dimensions must be positive integers")
 
-    name, coordinates = read_uv_map(mesh, uv_name)
+    name, coordinates = (
+        uv_data if uv_data is not None else read_uv_map(mesh, uv_name)
+    )
 
     if not mesh.polygons:
         raise ValueError("This mesh has no faces to measure")
@@ -304,6 +326,7 @@ def inspect_uv_mesh(
             "Density Tolerance must be between 0 and 100 percent"
         )
 
+    uv_data = read_uv_map(mesh, uv_name)
     result = measure_uv_density(
         mesh,
         matrix_world,
@@ -311,9 +334,10 @@ def inspect_uv_mesh(
         uv_name=uv_name,
         width=width,
         height=height,
+        uv_data=uv_data,
     )
 
-    _, coordinates = read_uv_map(mesh, result["uv_name"])
+    coordinates = uv_data[1]
     allowed_difference = target * tolerance / 100.0
 
     mismatched = []
@@ -360,7 +384,7 @@ def inspect_uv_mesh(
     mesh.loop_triangles.foreach_get("polygon_index", triangle_polygons)
     triangles = triangles.reshape(-1, 3)
     coverage, overlapping_faces = measure_tile_coverage(
-        np.array(coordinates, dtype=float).reshape(-1, 2),
+        np.asarray(coordinates, dtype=float).reshape(-1, 2),
         triangles,
         triangle_polygons,
     )
@@ -419,7 +443,10 @@ def plan_uv_density(
     name, coordinates = read_uv_map(mesh, result["uv_name"])
     layer = mesh.uv_layers.get(name)
 
-    if any(loop.pin_uv for loop in layer.data):
+    pin_uv = np.empty(len(layer.data), dtype=np.bool_)
+    layer.data.foreach_get("pin_uv", pin_uv)
+
+    if bool(pin_uv.any()):
         raise ValueError(
             "The UV map has pinned points. "
             "Unpin them before setting density"
@@ -543,8 +570,10 @@ def build_uv_density_mesh(
         if len(layer.data) != len(coordinates):
             raise RuntimeError("The copied UV map has a different corner count")
 
-        for loop, coordinate in zip(layer.data, coordinates):
-            loop.uv = coordinate
+        layer.data.foreach_set(
+            "uv",
+            np.asarray(coordinates, dtype=np.float32).ravel(),
+        )
 
         working.update()
 

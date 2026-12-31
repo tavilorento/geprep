@@ -3,6 +3,22 @@ import bpy
 from . import addon_updater_ops
 
 
+def preferred_export_folder(context=None):
+    """Return Default Export Folder from addon preferences, or ''."""
+    ctx = context if context is not None else bpy.context
+    preferences = getattr(ctx, "preferences", None)
+    addons = getattr(preferences, "addons", None)
+
+    if addons is None:
+        return ""
+
+    entry = addons.get(__package__)
+    if entry is None:
+        return ""
+
+    return (entry.preferences.export_directory or "").strip()
+
+
 class GEPREP_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 

@@ -31,6 +31,8 @@ them afterwards.
 | `manifest.py` | `geprep.manifest.json` fields, paths, QC data, JSON serialization |
 | `batch_cli.py` | `geprep_batch.py` checks, safe fixes, manifests, and exit codes |
 | `batch_hardening.py` | Batch filename/folder collisions, output uniqueness, `GEPREP_RESULT` spoof guard |
+| `batch_safety.py` | Safe-fix recovery abort, off-view-layer meshes, symlink and host-path safety, batch QC defaults |
+| `medium_operations.py` | UV editor mode lookup, origin recovery return, material isolation, preference fallback, UV/mesh QC parity and permissions |
 | `registration_rollback.py` | Transactional `register()` rollback, timer cleanup, re-enable cycles |
 | `origin.py` | Set Origin: all positions and depths, children, shape keys, refusals |
 

@@ -186,7 +186,11 @@ with tempfile.TemporaryDirectory() as folder:
     ex.publish_glb(temp, target, overwrite=False)
     check(open(target, "rb").read() == b"new" and os.path.exists(temp),
           "A new file is created from the finished export")
+    os.unlink(temp)
+    check(open(target, "rb").read() == b"new" and not os.path.exists(temp),
+          "Unlinking the temp hard link leaves the published file intact")
 
+    open(temp, "wb").write(b"new")
     open(target, "wb").write(b"old")
     check(raises(ex.publish_glb, "", temp, target, False)
           and open(target, "rb").read() == b"old",
@@ -350,5 +354,107 @@ check(
     len({p.as_posix().casefold() for p in nested.values()}) == 2,
     "Case-only parent folder differences also stay unique",
 )
+
+# ---------------------------------------------------- atomic publish modes
+import errno
+import stat as _stat
+
+with tempfile.TemporaryDirectory() as folder:
+    target = os.path.join(folder, "out.glb")
+    temp = os.path.join(folder, "t.glb")
+
+    def make_temp(content=b"glb-bytes"):
+        with open(temp, "wb") as handle:
+            handle.write(content)
+        return temp
+
+    old_umask = os.umask(0o022)
+    try:
+        make_temp(b"first")
+        ex.publish_glb(temp, target, overwrite=True)
+        check(
+            _stat.S_IMODE(os.stat(target).st_mode) == 0o644
+            and not os.path.exists(temp),
+            "publish_glb overwrite=True writes normal umask 0644 instead of 0600",
+        )
+
+        make_temp(b"second")
+        # umask restored below; mode checks continue outside the block.
+    finally:
+        os.umask(old_umask)
+
+    # Existing regular target mode is preserved on overwrite.
+    os.chmod(target, 0o640)
+    make_temp(b"third")
+    ex.publish_glb(temp, target, overwrite=True)
+    check(
+        _stat.S_IMODE(os.stat(target).st_mode) == 0o640
+        and open(target, "rb").read() == b"third",
+        "publish_glb preserves an existing target's permissions",
+    )
+
+    # Hard-link exclusive publish leaves a normal umask file and keeps temp for caller.
+    if os.path.exists(target):
+        os.unlink(target)
+    old_umask = os.umask(0o022)
+    try:
+        make_temp(b"linked")
+        ex.publish_glb(temp, target, overwrite=False)
+    finally:
+        os.umask(old_umask)
+    check(
+        _stat.S_IMODE(os.stat(target).st_mode) == 0o644
+        and os.path.exists(temp),
+        "Hard-link publish creates target with umask 0644 and keeps temp",
+    )
+    os.unlink(temp)
+
+    # Filesystem without hard links falls back cleanly to exclusive copy.
+    real_link = ex.os.link
+
+    def no_hardlinks(src, dst):
+        raise OSError(errno.ENOTSUP, "hard links unsupported")
+
+    ex.os.link = no_hardlinks
+    try:
+        if os.path.exists(target):
+            os.unlink(target)
+        make_temp(b"fallback")
+        ex.publish_glb(temp, target, overwrite=False)
+        check(
+            open(target, "rb").read() == b"fallback" and os.path.exists(temp),
+            "Hard-link unsupported filesystem falls back to exclusive copy",
+        )
+    finally:
+        ex.os.link = real_link
+
+    # Cleanup unlink failure never masks the real replace failure.
+    real_replace = ex.os.replace
+    real_unlink = ex.os.unlink
+
+    def broken_replace(src, dst):
+        raise RuntimeError("injected replace failure")
+
+    def broken_unlink(path):
+        raise PermissionError("injected cleanup lock")
+
+    good_glb = os.path.join(folder, "rewrite.glb")
+    open(good_glb, "wb").write(make_glb(document))
+    ex.os.replace = broken_replace
+    ex.os.unlink = broken_unlink
+    try:
+        prepare_raised = None
+        try:
+            ex.prepare_glb_names(good_glb, names)
+        except Exception as error:
+            prepare_raised = error
+        check(
+            isinstance(prepare_raised, RuntimeError)
+            and "injected replace failure" in str(prepare_raised),
+            "Temp cleanup PermissionError is suppressed and original error surfaces",
+        )
+    finally:
+        ex.os.replace = real_replace
+        ex.os.unlink = real_unlink
 
 print("ALL EXPORT LOGIC TESTS PASSED")

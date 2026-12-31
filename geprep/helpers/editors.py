@@ -136,7 +136,7 @@ def show_uv_editor(context, *, frame_selected=False):
     window, area = find_area(
         context,
         "IMAGE_EDITOR",
-        lambda space: space.ui_mode == "UV",
+        lambda space: space.mode == "UV",
     )
 
     if area is None:
@@ -146,11 +146,7 @@ def show_uv_editor(context, *, frame_selected=False):
         window, area = open_new_window(context, "IMAGE_EDITOR")
 
     space = area.spaces.active
-
-    try:
-        space.ui_mode = "UV"
-    except (AttributeError, TypeError):
-        space.mode = "UV"
+    space.mode = "UV"
 
     def frame():
         if frame_selected:
