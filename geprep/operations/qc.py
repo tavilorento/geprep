@@ -51,11 +51,12 @@ def inspect_mesh_qc(
     }
 
     try:
-        found, totals = inspect_base_mesh(
+        counts, totals = inspect_base_mesh(
             obj.data,
             obj.matrix_world,
             unit_scale,
             distance,
+            counts_only=True,
         )
     except Exception as error:
         return {
@@ -67,10 +68,6 @@ def inspect_mesh_qc(
         }
 
     labels = {key: label for key, label, _ in MESH_FINDINGS}
-    counts = {
-        key: len(found.get(key, ()))
-        for key, _, _ in MESH_FINDINGS
-    }
     ignored = {"boundaries"} if allow_open_boundaries else set()
     significant = [
         key
@@ -83,7 +80,10 @@ def inspect_mesh_qc(
         message = "Mesh is empty"
     elif significant:
         status = "INSPECT"
-        message = finding_message(labels, counts)
+        message = finding_message(
+            labels,
+            {k: v for k, v in counts.items() if k not in ignored},
+        )
     else:
         status = "PASSED"
         message = ""
@@ -192,6 +192,7 @@ def inspect_materials_qc(
     max_size,
     image_cache,
     image_names,
+    input_root=None,
 ):
     """Return the material report for one object."""
     checker = getattr(obj, "geprep_checker", None)
@@ -212,6 +213,7 @@ def inspect_materials_qc(
             image_cache=image_cache,
             max_size=max_size,
             image_names=image_names,
+            path_root=input_root,
         )
         return posix_texture_paths(report)
     except Exception as error:
@@ -239,6 +241,7 @@ def inspect_object_qc(
     image_cache,
     image_names,
     allow_open_boundaries=False,
+    input_root=None,
 ):
     """Return mesh, UV, and material results for one object."""
     mesh = inspect_mesh_qc(
@@ -261,6 +264,7 @@ def inspect_object_qc(
         max_size=material_max_size,
         image_cache=image_cache,
         image_names=image_names,
+        input_root=input_root,
     )
 
     return {
@@ -285,6 +289,7 @@ def collect_qc(
     uv_tolerance=DEFAULT_UV_TOLERANCE,
     material_max_size=DEFAULT_MATERIAL_MAX_SIZE,
     allow_open_boundaries=False,
+    input_root=None,
 ):
     """Collect QC for objects, sorted by name, as JSON-ready data."""
     objects = sorted(objects, key=lambda obj: (obj.name.casefold(), obj.name))
@@ -306,6 +311,7 @@ def collect_qc(
             image_cache=image_cache,
             image_names=image_names,
             allow_open_boundaries=allow_open_boundaries,
+            input_root=input_root,
         )
 
     return {

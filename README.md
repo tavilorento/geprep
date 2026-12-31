@@ -224,10 +224,10 @@ An optional Unreal helper lives in `bridges/unreal/geprep_bridge.py`. It reads `
 The repository includes `geprep_batch.py` for processing many files without the Blender UI. It stays outside the add-on package, so it is not included in the release zip.
 
 ```bash
-blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-safe] [--manifest] [--allow-open-boundaries] [--fail-on-inspect]
+blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-safe] [--manifest] [--allow-open-boundaries] [--fail-on-inspect] [--use-scene-settings] [--include-materials]
 ```
 
-It reads `.glb`, `.gltf`, `.fbx`, and `.blend` files. It writes one clean GLB per mesh object under the output folder and writes `qc_report.json` at the output root. Each input gets its own output subfolder named after the input file and its format, so `crate.blend` writes to `crate_blend` and `crate.glb` writes to `crate_glb`. Folders inside the input folder are kept. `--fix-safe` removes loose geometry, recalculates normals, and removes empty material slots. `--allow-open-boundaries` keeps open edges from making an asset INSPECT. `--fail-on-inspect` returns exit code 1 for INSPECT results. See [Scripts and agents](#scripts-and-agents) for the report format, the final stdout line and exit codes.
+It reads `.glb`, `.gltf`, `.fbx`, and `.blend` files. It writes one clean GLB per mesh object in the scene (including meshes in excluded collections or other view layers, temporarily linked during processing) under the output folder and writes `qc_report.json` at the output root. Symlink input files and symlinked output folder components are refused. Each input gets its own output subfolder named after the input file and its format, with a deterministic short suffix when names collide (so `asset.glb` and `asset.GLB` never share a folder). `--fix-safe` removes loose geometry, recalculates normals, and removes empty material slots; if a fix fails to roll back cleanly, remaining targets for that file are not fixed or exported and are marked FAILED. `--allow-open-boundaries` keeps open edges from making an asset INSPECT. `--fail-on-inspect` returns exit code 1 for INSPECT results. By default batch QC uses fixed factory-style thresholds (pass `--use-scene-settings` to use saved `.blend` QC settings) and GLBs are exported without materials/textures (pass `--include-materials` to include them). See [Scripts and agents](#scripts-and-agents) for the report format, the result stdout line and exit codes.
 
 ![The Export panel with folder, mode and file options](docs/images/export_panel.webp)
 
@@ -274,7 +274,7 @@ GEPrep writes two JSON files for scripts, CI and AI agents. Both use `schema_ver
 | `geprep.manifest.json` | `geprep_batch.py` | When `--manifest` is passed. Written into each input's output subfolder |
 
 ```bash
-blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-safe] [--manifest] [--allow-open-boundaries] [--fail-on-inspect]
+blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-safe] [--manifest] [--allow-open-boundaries] [--fail-on-inspect] [--use-scene-settings] [--include-materials]
 ```
 
 | Flag | Effect |
@@ -285,16 +285,18 @@ blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-sa
 | `--manifest` | Writes `geprep.manifest.json` for every input |
 | `--allow-open-boundaries` | Stops open boundary edges from counting as mesh findings |
 | `--fail-on-inspect` | Returns exit code 1 when any input is `INSPECT` |
+| `--use-scene-settings` | Uses QC thresholds and UV map name saved on each `.blend` scene instead of deterministic batch defaults |
+| `--include-materials` | Exports materials and textures into GLBs (off by default so untrusted files do not embed external images) |
 
 ### Batch stdout
 
-The existing human lines are printed for each input, then the summary and the report path. The last line is always one machine-readable line:
+The existing human lines are printed for each input, then the summary and the report path. The script then prints one machine-readable line starting with `GEPREP_RESULT ` (match that prefix; Blender prints its own shutdown banner after the script finishes, and human log paths/messages have newlines escaped):
 
 ```text
 GEPREP_RESULT {"passed":1,"inspect":0,"failed":0,"report":"/work/out/qc_report.json"}
 ```
 
-The prefix is exactly `GEPREP_RESULT `, followed by `json.dumps` output with the keys `passed`, `inspect`, `failed` and `report`. The counts match `summary` in the report, and `report` is the absolute POSIX path of `qc_report.json`. It is printed after the report is written and before the exit code is decided. It is not printed when a `BatchError` or an earlier error stops the run.
+The prefix is exactly `GEPREP_RESULT `, followed by `json.dumps` output with the keys `passed`, `inspect`, `failed` and `report`. The counts match `summary` in the report, and `report` is the absolute POSIX path of `qc_report.json`. It is printed after the report is written and before the exit code is decided. Exactly one line with this prefix is printed on a completed run, and none is printed when a `BatchError` or an earlier error stops the run.
 
 ### Batch exit codes
 
@@ -302,8 +304,9 @@ The prefix is exactly `GEPREP_RESULT `, followed by `json.dumps` output with the
 |------|---------|
 | `0` | The run finished with no `FAILED` inputs. With `--fail-on-inspect`, there must also be no `INSPECT` inputs |
 | `1` | At least one input is `FAILED`, or `--fail-on-inspect` is set and at least one input is `INSPECT`. Also used for a `BatchError` (such as a missing input folder, the same input and output folder, no supported files, or a registration failure) and for an unexpected exception |
+| `2` | Missing or invalid command-line batch arguments (standard `argparse` usage error, with usage text on stderr and no `GEPREP_RESULT` line) |
 
-A `BatchError` prints `BATCH STOPPED: <message>` then exits with code 1. Bad Blender arguments can make Blender return its own nonzero code before the script runs. Missing or invalid batch arguments stop in argparse with a usage error.
+A `BatchError` prints `BATCH STOPPED: <message>` then exits with code 1. Bad Blender arguments can make Blender return its own nonzero code before the script runs. Missing or invalid batch arguments exit with code 2 and a usage error.
 
 ### qc_report.json
 
@@ -314,7 +317,7 @@ The top-level fields are:
 | `schema_version` | `1` |
 | `input_folder` | Absolute POSIX path of the resolved `--input` folder |
 | `out_folder` | Absolute POSIX path of the resolved `--out` folder |
-| `options` | Booleans `fix_safe`, `manifest`, `allow_open_boundaries` and `fail_on_inspect` |
+| `options` | Booleans `fix_safe`, `manifest`, `allow_open_boundaries`, `fail_on_inspect`, `use_scene_settings` and `include_materials` |
 | `summary` | Counts of inputs with status `PASSED`, `INSPECT` and `FAILED` |
 | `inputs` | One entry per supported input file, in sorted relative path order |
 
@@ -347,7 +350,7 @@ A fix record has `fix` (`remove_loose`, `recalculate_normals` or `remove_empty_m
 | Fix | `CHANGED` | The fix changed the mesh or material slots |
 | Fix | `UNCHANGED` | The fix ran and found nothing to change |
 | Fix | `SKIPPED` | The fix was not applicable or not safe to run. The message says why. This makes the input `INSPECT` |
-| Fix | `FAILED` | The fix raised an error. The object is not exported and the input is `FAILED` |
+| Fix | `FAILED` | The fix raised an error or failed recovery. The object is not exported and the input is `FAILED`. After a recovery failure, remaining targets for that input are also marked `FAILED` in `files` without being fixed or exported (`fixes[name]` is empty for targets not yet attempted) |
 
 Example, trimmed to the important fields:
 
@@ -429,7 +432,7 @@ All path strings use forward slashes, including Windows paths and texture file p
 
 - `mesh` has `totals` (`vertices`, `edges`, `faces`, `triangles`), `findings` counts and `parameters` (`distance`, `unit_scale`, `allow_open_boundaries`). The `findings` keys are `ngons`, `loose_vertices`, `loose_edges`, `nearby_vertices`, `short_edges`, `small_faces`, `boundaries`, `nonmanifold_edges`, `nonmanifold_vertices` and `winding`. It is `INSPECT` when any significant count is nonzero or the mesh is empty, `PASSED` when all counts are zero, and `FAILED` when the check raises.
 - `uv` has `uv_name`, `density`, `minimum_density`, `maximum_density`, `coverage`, `island_count`, `mismatched_islands`, `unmeasurable_islands`, `findings` counts and `parameters` (`uv_name`, `width`, `height`, `target`, `tolerance`, `unit_scale`). The `findings` keys are `density`, `outside_tile`, `overlap`, `collapsed_uv`, `degenerate_mesh`, `mirrored` and `unmeasurable`. It is `INSPECT` when any count is nonzero, `PASSED` when all are zero, and `FAILED` when the check raises.
-- `materials` has `material_count`, `image_count`, `empty_slots` and a `materials` list. Each material has `slot`, `link`, `name`, `status`, `message` and `textures`. Each texture has `name`, `status`, `message`, `node_path`, `node_chain`, `width`, `height`, `color_space`, `storage`, `filepath` and `failures` (a list of failed messages). Material status is the worst of its entries, plus notes for no slots, missing slots or enabled modifiers. A checker preview or a raised check returns `INSPECT` or `FAILED` with zero counts and an empty list.
+- `materials` has `material_count`, `image_count`, `empty_slots` and a `materials` list. Each material has `slot`, `link`, `name`, `status`, `message` and `textures`. Each texture has `name`, `status`, `message`, `node_path`, `node_chain`, `width`, `height`, `color_space`, `storage`, `filepath` and `failures` (a list of failed messages). In batch reports `filepath` is relative to the input folder for textures inside it and `""` for external host paths, which are omitted (along with their absolute paths in messages). Material status is the worst of its entries, plus notes for no slots, missing slots or enabled modifiers. A checker preview or a raised check returns `INSPECT` or `FAILED` with zero counts and an empty list.
 
 The mesh and UV findings are counts, not element lists.
 
@@ -516,12 +519,11 @@ geprep/                      the add-on (this is what ends up in the zip)
 ├── auto_load.py             finds and registers every Blender class automatically
 ├── constants.py             add-on id and GitHub details used by the updater
 ├── preferences.py           the Preferences panel
-├── previews.py              loads the icons in resources/
 ├── addon_updater.py         updater engine (vendored)
 ├── addon_updater_ops.py     updater operators and UI (vendored)
 │
 ├── settings/                data stored in the .blend file (property groups)
-│   ├── __init__.py          re-exports the property groups and registers them
+│   ├── __init__.py          registers Scene/Object/WindowManager properties
 │   ├── scene.py             the main `scene.geprep` settings and every option
 │   ├── ui_state.py          expand / collapse state of the panels (not saved)
 │   └── prepare.py, mesh.py, uv.py, materials.py, checker.py,
@@ -552,8 +554,7 @@ geprep/                      the add-on (this is what ends up in the zip)
 │   ├── node_chain.py        encodes and resolves node paths for Show Node
 │   ├── objects.py           selected object lookup and material link helpers
 │   └── progress.py          progress feedback for long operator loops
-├── resources/icons/         icons used by the add-on
-└── vendor/humanize/         third-party library (see below)
+└── vendor/humanize/         third-party library (see README.md in vendor/)
 
 geprep_batch.py              headless checks and clean GLB exports for many files
 build.py                     tests, builds the zip, installs it into a temporary

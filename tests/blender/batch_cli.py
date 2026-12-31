@@ -85,7 +85,8 @@ def clear_scene():
 def run_batch(repo, input_folder, out_folder, *options):
     command = [
         bpy.app.binary_path,
-        "-b",
+        "--background",
+        "--factory-startup",
         "--python",
         str(repo / "geprep_batch.py"),
         "--",
@@ -284,8 +285,8 @@ try:
               "The manifest records the opened blend file")
         check(manifest["blend_file_rel"] is not None,
               "The manifest has a relative blend path")
-        check(manifest["status"] in {"PASSED", "INSPECT", "FAILED"},
-              "The manifest keeps the batch report status")
+        check(manifest["status"] == entry["status"] == "PASSED",
+              "The manifest status equals the batch report status PASSED")
 
         out_inspect = root / "out_inspect"
         result = run_batch(

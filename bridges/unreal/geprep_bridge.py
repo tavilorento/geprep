@@ -15,6 +15,7 @@ Inside Unreal Editor's Python console:
 
 import argparse
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -25,56 +26,107 @@ MANIFEST_FILENAME = "geprep.manifest.json"
 SCHEMA_VERSION = 1
 
 
+def _reject_json_constant(value):
+    raise ValueError(f"Non-finite JSON value is not allowed: {value}")
+
+
+def _validate_optional_path_text(value, label):
+    if value is None:
+        return
+
+    if not isinstance(value, str):
+        raise TypeError(f"Manifest field {label!r} must be a string or null")
+
+    if "\x00" in value:
+        raise ValueError(f"Manifest field {label!r} contains an embedded NUL byte")
+
+
 def load_manifest(path):
-    """Read and lightly validate a geprep.manifest.json file."""
+    """Read and validate a geprep.manifest.json file."""
     path = Path(path)
 
     with path.open(encoding="utf-8") as handle:
-        document = json.load(handle)
+        document = json.load(handle, parse_constant=_reject_json_constant)
 
     if not isinstance(document, dict):
         raise TypeError(f"Not a GEPrep manifest: {path}")
 
-    version = document.get("schema_version", 0)
+    version = document.get("schema_version")
 
-    if not isinstance(version, int) or version > SCHEMA_VERSION:
+    if type(version) is not int or version < 1:
+        raise ValueError(f"Invalid manifest schema version: {version!r}")
+
+    if version > SCHEMA_VERSION:
         raise ValueError(
             f"Manifest schema {version!r} is newer than this helper supports"
         )
+
+    files = document.get("files")
+
+    if not isinstance(files, list) or any(
+        not isinstance(entry, dict) for entry in files
+    ):
+        raise TypeError("Manifest 'files' must be a list of objects")
+
+    for key in ("blend_file", "blend_file_rel", "export_folder"):
+        _validate_optional_path_text(document.get(key), key)
+
+    for entry in files:
+        for key in ("path", "rel"):
+            if key in entry:
+                _validate_optional_path_text(entry[key], key)
+
+        if "status" in entry and not isinstance(entry["status"], str):
+            raise TypeError("Manifest file 'status' must be a string")
 
     return document
 
 
 def fallback_bases(manifest, manifest_dir):
-    """Return local folders used to resolve relative manifest paths."""
+    """Return local folders used to resolve manifest paths.
+
+    The manifest's own folder comes first, then a valid existing export_folder.
+    """
     bases = []
-    folder_text = manifest.get("export_folder")
-
-    if folder_text:
-        folder = Path(folder_text)
-
-        if folder.is_dir():
-            bases.append(folder)
 
     if manifest_dir is not None:
-        base = Path(manifest_dir)
+        bases.append(Path(manifest_dir))
 
-        if base not in bases:
-            bases.append(base)
+    folder_text = manifest.get("export_folder")
+
+    if isinstance(folder_text, str) and folder_text and "\x00" not in folder_text:
+        folder = Path(folder_text)
+
+        try:
+            is_dir = folder.is_dir()
+            resolved = folder.resolve() if is_dir else None
+        except OSError:
+            is_dir = False
+            resolved = None
+
+        if is_dir and all(
+            existing.resolve() != resolved for existing in bases
+        ):
+            bases.append(folder)
 
     return bases
 
 
 def clean_relative(relative):
-    """Return a relative Path, or None for empty, absolute or non-text input.
+    """Return a relative Path, or None for unsafe/non-relative input.
 
     Backslashes count as separators, so a manifest written on Windows reads
-    the same everywhere.
+    the same everywhere. Windows drive prefixes are refused on every OS.
     """
-    if not isinstance(relative, str) or not relative:
+    if not isinstance(relative, str) or not relative or "\x00" in relative:
         return None
 
-    path = Path(relative.replace("\\", "/"))
+    normalized = relative.replace("\\", "/")
+
+    if ntpath.splitdrive(normalized)[0]:
+        return None
+
+    path = Path(normalized)
 
     if path.is_absolute() or path.anchor:
         return None
@@ -93,8 +145,11 @@ def resolve_inside(base, relative):
     if clean is None:
         return None
 
-    root = Path(base).resolve()
-    candidate = (root / clean).resolve()
+    try:
+        root = Path(base).resolve()
+        candidate = (root / clean).resolve()
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return None
 
     if candidate != root and root not in candidate.parents:
         return None
@@ -106,11 +161,14 @@ def resolve_blend_file(manifest, manifest_dir=None):
     """Find the blend file, falling back to relative paths on local folders."""
     blend = manifest.get("blend_file")
 
-    if blend:
-        path = Path(blend)
+    if isinstance(blend, str) and blend and "\x00" not in blend:
+        try:
+            path = Path(blend)
 
-        if path.is_file():
-            return path.resolve()
+            if path.is_file():
+                return path.resolve()
+        except (OSError, ValueError):
+            pass
 
     # The blend file usually sits above the export folder, so this path
     # may hold ``..`` on purpose. It is only reported, never imported.
@@ -118,33 +176,77 @@ def resolve_blend_file(manifest, manifest_dir=None):
 
     if relative is not None:
         for base in fallback_bases(manifest, manifest_dir):
-            path = base / relative
+            try:
+                path = base / relative
 
-            if path.is_file():
-                return path.resolve()
+                if path.is_file():
+                    return path.resolve()
+            except (OSError, ValueError):
+                continue
 
     return None
 
 
+def _is_glb_file(path):
+    try:
+        return path.suffix.lower() == ".glb" and path.is_file()
+    except OSError:
+        return False
+
+
+def _confined_path_candidates(bases, path_text):
+    """Return existing-or-not candidates for `path` only within known bases."""
+    if (
+        not isinstance(path_text, str)
+        or not path_text
+        or "\x00" in path_text
+    ):
+        return []
+
+    candidates = []
+    native = Path(path_text)
+
+    try:
+        is_absolute = native.is_absolute()
+    except (OSError, ValueError):
+        return []
+
+    if is_absolute:
+        try:
+            candidate = native.resolve()
+            roots = [base.resolve() for base in bases]
+        except (OSError, RuntimeError, ValueError):
+            return []
+
+        for root in roots:
+            if candidate == root or root in candidate.parents:
+                candidates.append(candidate)
+    else:
+        for base in bases:
+            inside = resolve_inside(base, path_text)
+
+            if inside is not None:
+                candidates.append(inside)
+
+    return candidates
+
+
 def resolve_glb_files(manifest, manifest_dir=None):
-    """Return the exported GLB files that still exist, sorted by path."""
+    """Return exported .glb files confined to manifest/export bases, sorted."""
     bases = fallback_bases(manifest, manifest_dir)
+    entries = manifest.get("files")
+
+    if not isinstance(entries, list):
+        return []
+
     found = []
     seen = set()
 
-    for entry in manifest.get("files", []):
-        if not isinstance(entry, dict):
-            continue
-
-        status = entry.get("status", "EXPORTED")
-
-        if status not in {None, "EXPORTED"}:
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("status") != "EXPORTED":
             continue
 
         candidates = []
-
-        if entry.get("path"):
-            candidates.append(Path(entry["path"]))
 
         for base in bases:
             inside = resolve_inside(base, entry.get("rel"))
@@ -152,15 +254,24 @@ def resolve_glb_files(manifest, manifest_dir=None):
             if inside is not None:
                 candidates.append(inside)
 
+        candidates.extend(
+            _confined_path_candidates(bases, entry.get("path"))
+        )
+
         for candidate in candidates:
-            if candidate.is_file():
+            if not _is_glb_file(candidate):
+                continue
+
+            try:
                 resolved = candidate.resolve()
+            except (OSError, RuntimeError):
+                continue
 
-                if resolved not in seen:
-                    seen.add(resolved)
-                    found.append(resolved)
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(resolved)
 
-                break
+            break
 
     return sorted(found, key=lambda path: path.as_posix().casefold())
 
@@ -266,7 +377,7 @@ def get_default_blender_exe(platform=None, roots=None, which=None):
 def import_glb_files(
     glb_paths,
     destination_path="/Game/GEPrep",
-    replace_existing=True,
+    replace_existing=False,
 ):
     """Import GLB files into Unreal. Must run inside Unreal Editor."""
     try:
@@ -299,7 +410,7 @@ def import_glb_files(
 def import_manifest(
     manifest_path,
     destination_path="/Game/GEPrep",
-    replace_existing=True,
+    replace_existing=False,
 ):
     """Read a manifest and import every exported GLB into Unreal."""
     manifest = load_manifest(manifest_path)
@@ -337,6 +448,11 @@ def main(argv=None):
         action="store_true",
         help="import the GLBs into the running Unreal Editor",
     )
+    parser.add_argument(
+        "--replace-existing",
+        action="store_true",
+        help="allow Unreal imports to overwrite and save existing assets",
+    )
     args = parser.parse_args(argv)
 
     manifest_path = Path(args.manifest)
@@ -361,6 +477,7 @@ def main(argv=None):
         imported = import_manifest(
             args.manifest,
             destination_path=args.destination,
+            replace_existing=args.replace_existing,
         )
     except RuntimeError as error:
         print(error)

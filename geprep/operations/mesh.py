@@ -21,10 +21,10 @@ MESH_FINDINGS = (
 )
 
 
-def find_nearby_vertices(points, distance):
+def find_nearby_vertices(points, distance, *, count_only=False):
     """Find vertices with another vertex within the distance."""
     if len(points) < 2:
-        return []
+        return 0 if count_only else []
 
     tree = KDTree(len(points))
 
@@ -34,6 +34,7 @@ def find_nearby_vertices(points, distance):
     tree.balance()
 
     found = []
+    count = 0
 
     for index, point in enumerate(points):
         nearest = tree.find_n(point, 2)
@@ -42,18 +43,24 @@ def find_nearby_vertices(points, distance):
             other_index != index and separation <= distance
             for _, other_index, separation in nearest
         ):
-            found.append(index)
+            if count_only:
+                count += 1
+            else:
+                found.append(index)
 
-    return found
+    return count if count_only else found
 
 
-def find_nonmanifold_vertices(mesh):
+def find_nonmanifold_vertices(mesh, *, count_only=False):
     """Find vertices Blender classifies as non-manifold."""
     bm = bmesh.new()
 
     try:
         bm.from_mesh(mesh)
         bm.verts.index_update()
+
+        if count_only:
+            return sum(1 for vertex in bm.verts if not vertex.is_manifold)
 
         return [
             vertex.index
@@ -65,8 +72,13 @@ def find_nonmanifold_vertices(mesh):
         bm.free()
 
 
-def inspect_base_mesh(mesh, matrix_world, unit_scale, distance):
-    """Inspect base geometry using distances in metres and areas in m²."""
+def inspect_base_mesh(mesh, matrix_world, unit_scale, distance, *, counts_only=False):
+    """Inspect base geometry using distances in metres and areas in m².
+
+    Returns (found, totals). Normally `found` maps finding keys to index lists;
+    with `counts_only=True` it maps them directly to integer counts without
+    building per-finding index lists.
+    """
     if mesh.is_editmode:
         raise ValueError("Return to Object Mode before checking this mesh")
 
@@ -92,6 +104,9 @@ def inspect_base_mesh(mesh, matrix_world, unit_scale, distance):
         for point in points
     ):
         raise ValueError("The mesh contains invalid vertex coordinates")
+
+    if counts_only:
+        return _inspect_base_mesh_counts(mesh, points, distance, unit_scale)
 
     found = {
         key: []
@@ -187,6 +202,105 @@ def inspect_base_mesh(mesh, matrix_world, unit_scale, distance):
     )
 
     return found, totals
+
+
+def _inspect_base_mesh_counts(mesh, points, distance, unit_scale):
+    """Counts-only counterpart to inspect_base_mesh with matching semantics."""
+    edge_count = len(mesh.edges)
+    edge_faces = [0] * edge_count
+    first_a = [-1] * edge_count
+    first_b = [-1] * edge_count
+    winding_bad = bytearray(edge_count)
+    incident = bytearray(len(mesh.vertices))
+    short_edges = 0
+
+    for edge in mesh.edges:
+        a, b = edge.vertices
+        incident[a] = 1
+        incident[b] = 1
+
+        if (points[b] - points[a]).length <= distance:
+            short_edges += 1
+
+    ngons = 0
+
+    for polygon in mesh.polygons:
+        loops = polygon.loop_indices
+        count = len(loops)
+
+        if count > 4:
+            ngons += 1
+
+        for position in range(count):
+            current = loops[position]
+            following = loops[(position + 1) % count]
+            loop = mesh.loops[current]
+            a = loop.vertex_index
+            b = mesh.loops[following].vertex_index
+
+            incident[a] = 1
+            edge_index = loop.edge_index
+            seen = edge_faces[edge_index]
+
+            if seen == 0:
+                first_a[edge_index] = a
+                first_b[edge_index] = b
+            elif seen == 1 and (a != first_b[edge_index] or b != first_a[edge_index]):
+                winding_bad[edge_index] = 1
+
+            edge_faces[edge_index] = seen + 1
+
+    loose_edges = boundaries = nonmanifold_edges = winding = 0
+
+    for edge_index, seen in enumerate(edge_faces):
+        if seen == 0:
+            loose_edges += 1
+        elif seen == 1:
+            boundaries += 1
+        elif seen > 2:
+            nonmanifold_edges += 1
+        elif winding_bad[edge_index]:
+            winding += 1
+
+    mesh.calc_loop_triangles()
+    areas = [0.0] * len(mesh.polygons)
+
+    for triangle in mesh.loop_triangles:
+        a, b, c = [
+            points[index]
+            for index in triangle.vertices
+        ]
+        area = (b - a).cross(c - a).length * 0.5
+
+        if not math.isfinite(area):
+            raise ValueError("The mesh contains an invalid triangle area")
+
+        areas[triangle.polygon_index] += area
+
+    area_threshold = distance ** 2
+
+    if any(not math.isfinite(area) for area in areas):
+        raise ValueError("The mesh contains an invalid face area")
+
+    counts = {
+        "ngons": ngons,
+        "loose_vertices": incident.count(0),
+        "loose_edges": loose_edges,
+        "nearby_vertices": find_nearby_vertices(points, distance, count_only=True),
+        "short_edges": short_edges,
+        "small_faces": sum(1 for area in areas if area <= area_threshold),
+        "boundaries": boundaries,
+        "nonmanifold_edges": nonmanifold_edges,
+        "nonmanifold_vertices": find_nonmanifold_vertices(mesh, count_only=True),
+        "winding": winding,
+    }
+    totals = (
+        len(mesh.vertices),
+        len(mesh.edges),
+        len(mesh.polygons),
+        len(mesh.loop_triangles),
+    )
+    return counts, totals
 
 
 def select_mesh_elements(mesh, indices, mode):

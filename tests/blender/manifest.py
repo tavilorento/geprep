@@ -147,8 +147,34 @@ try:
         json.dumps(document, allow_nan=False)
         check(True, "The manifest is cleanly JSON-serializable")
 
-        check(document["status"] in {"PASSED", "INSPECT", "FAILED"},
-              "The manifest keeps the PASSED, INSPECT, FAILED status")
+        check(document["status"] == "PASSED",
+              "The manifest status is exactly PASSED for clean exported QC")
+
+        # All-skipped re-export must not report PASSED or claim objects exported.
+        settings.export_overwrite = False
+        select(cube)
+        check(bpy.ops.geprep.export_glb() == {"FINISHED"},
+              "All-skipped export still returns FINISHED")
+        with open(path, encoding="utf-8") as handle:
+            skipped_doc = json.load(handle)
+        check(skipped_doc["status"] == "INSPECT"
+              and skipped_doc["objects"] == []
+              and len(skipped_doc["files"]) == 1
+              and skipped_doc["files"][0]["status"] == "SKIPPED",
+              "All-skipped manifest has status INSPECT and empty objects list")
+
+        # Partial export: only EXPORTED objects appear in manifest objects.
+        cube2 = make_cube("Cube2")
+        select(cube, cube2)
+        check(bpy.ops.geprep.export_glb() == {"FINISHED"},
+              "Partial export with one skipped and one new file runs")
+        with open(path, encoding="utf-8") as handle:
+            partial_doc = json.load(handle)
+        partial_statuses = [item["status"] for item in partial_doc["files"]]
+        check(partial_doc["objects"] == [cube2.name]
+              and sorted(partial_statuses) == ["EXPORTED", "SKIPPED"]
+              and partial_doc["status"] == "PASSED",
+              "Partial manifest objects lists only EXPORTED objects")
 
     print("ALL MANIFEST EXPORT TESTS PASSED")
 
