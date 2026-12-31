@@ -47,39 +47,35 @@ check(props_present(), "Add-on starts enabled with properties attached")
 addon_utils.disable(module_name, default_set=False, handle_error=fail)
 check(not props_present() and no_classes_left(), "Clean disable removes properties and classes")
 
-# 1. previews.register() runs, then raises: direct register() rolls back; direct register/unregister pairs.
-previews_mod = module_sub("previews")
-original_previews_register = previews_mod.register
+# 1. settings.register() hook runs after classes, then raises: rollback removes all.
+settings_hook_mod = module_sub("settings")
+original_settings_register = settings_hook_mod.register
 
 
-def failing_previews_register():
-    original_previews_register()
-    raise RuntimeError("simulated previews.register failure after loading")
+def failing_settings_register():
+    original_settings_register()
+    raise RuntimeError("simulated settings.register failure after attaching properties")
 
 
-previews_mod.register = failing_previews_register
+settings_hook_mod.register = failing_settings_register
 raised = False
 try:
     pkg.register()
 except RuntimeError as error:
-    raised = "simulated previews.register failure" in str(error)
+    raised = "simulated settings.register failure" in str(error)
 finally:
-    previews_mod.register = original_previews_register
+    settings_hook_mod.register = original_settings_register
 
-check(raised, "Failing previews.register() propagates its error")
+check(raised, "Failing settings.register() hook propagates its error")
 check(
-    not props_present()
-    and no_classes_left()
-    and previews_mod.preview_collections == {},
-    "Transactional rollback removes properties, classes and preview collections",
+    not props_present() and no_classes_left(),
+    "Transactional rollback removes properties and classes after module hook failure",
 )
 
 pkg.register()
 check(
-    props_present()
-    and not no_classes_left()
-    and bool(previews_mod.preview_collections),
-    "Direct geprep.register() succeeds cleanly after transient failure",
+    props_present() and not no_classes_left(),
+    "Direct geprep.register() succeeds cleanly after transient hook failure",
 )
 pkg.unregister()
 check(

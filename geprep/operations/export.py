@@ -53,7 +53,7 @@ GLB_JSON_CHUNK = 0x4E4F534A
 MAX_STEM_BYTES = 180
 MAX_NOTES = 3
 
-_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{prefix}{index}"
     for prefix in ("COM", "LPT")
     for index in range(1, 10)
@@ -63,7 +63,7 @@ _RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
 def glb_file_stem(name):
     """Remove characters that cannot be used in filenames."""
     name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", name)
-    name = name.strip().rstrip(".") or "Assets"
+    name = name.strip().rstrip(" .") or "Assets"
 
     if name.split(".")[0].upper() in _RESERVED_NAMES:
         name = "_" + name
@@ -71,7 +71,7 @@ def glb_file_stem(name):
     while len(name.encode("utf-8")) > MAX_STEM_BYTES:
         name = name[:-1]
 
-    return name
+    return name.rstrip(" .") or "Assets"
 
 
 def default_glb_name():
@@ -344,10 +344,9 @@ def publish_glb(temporary, destination, overwrite):
     created = False
 
     try:
-        with open(temporary, "rb") as source:
-            with open(destination, "xb") as output:
-                created = True
-                shutil.copyfileobj(source, output)
+        with open(temporary, "rb") as source, open(destination, "xb") as output:
+            created = True
+            shutil.copyfileobj(source, output)
 
         os.chmod(destination, _umask_default_mode())
     except Exception:

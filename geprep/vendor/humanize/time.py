@@ -5,7 +5,7 @@ These are largely borrowed from Django's `contrib.humanize`.
 
 from __future__ import annotations
 
-__lazy_modules__ = {"humanize.i18n", "humanize.number"}
+# Locale activation requires external locale data, which is not vendored here.
 
 from enum import Enum
 from functools import total_ordering

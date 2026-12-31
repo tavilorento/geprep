@@ -1,7 +1,12 @@
 import bpy
 from math import isclose
 from ..helpers.objects import has_animation
-from .naming import remove_numeric_suffix, reserve_name
+from .naming import (
+    MAX_NAME_BYTES,
+    remove_numeric_suffix,
+    reserve_name,
+    truncate_name_bytes,
+)
 
 
 def collect_prepare_sources(selected, include_children):
@@ -110,20 +115,28 @@ def plan_prepare_names(
     for obj in ordered_sources:
         if obj.type == "MESH":
             stem = remove_numeric_suffix(obj.name)
-
-            if use_sm_prefix and not stem.startswith("SM_"):
-                stem = f"SM_{stem}"
-
-            requested = f"{stem}.001" if number_variants else stem
+            prefix = (
+                "SM_"
+                if use_sm_prefix and not stem.startswith("SM_")
+                else ""
+            )
+            suffix = ".001" if number_variants else ""
 
         elif obj.type == "EMPTY":
-            requested = f"{obj.name}_Prepared"
+            stem = obj.name
+            prefix = ""
+            suffix = "_Prepared"
 
         else:
             raise ValueError(
                 f"Cannot plan a prepared name for {obj.name!r}: "
                 f"unsupported object type {obj.type!r}"
             )
+
+        budget = MAX_NAME_BYTES - len((prefix + suffix).encode("utf-8"))
+        requested = (
+            f"{prefix}{truncate_name_bytes(stem, budget)}{suffix}"
+        )
 
         planned_names[obj] = reserve_name(requested, reserved)
 
@@ -538,8 +551,6 @@ def prepare_assets(
     return {
         "copies": copies,
         "original_visibility": original_visibility,
-        "original_selection": original_selection,
-        "original_active": original_active,
         "view_layer": context.view_layer.name,
     }
 

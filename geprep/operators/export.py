@@ -17,7 +17,11 @@ from ..operations.export import (
     plan_glb_files,
     summarize_notes,
 )
-from ..operations.manifest import build_manifest, write_manifest
+from ..operations.manifest import (
+    build_manifest,
+    exported_object_names,
+    write_manifest,
+)
 from ..operations.materials import inspect_object_materials
 from ..operations.qc import collect_qc
 from ..preferences import preferred_export_folder
@@ -84,17 +88,22 @@ def write_export_manifest(settings, objects, records, folder, unit_scale):
         uv_tolerance=settings.uv_tolerance,
         material_max_size=settings.material_max_texture_size,
     )
-    status = (
-        "FAILED"
-        if any(record["status"] == "FAILED" for record in records)
-        else qc["status"]
+    has_exported = any(
+        record["status"] == "EXPORTED" for record in records
     )
+    if any(record["status"] == "FAILED" for record in records):
+        status = "FAILED"
+    elif not has_exported:
+        status = "INSPECT"
+    else:
+        status = qc["status"]
+
     document = build_manifest(
         blend_file=bpy.data.filepath,
         export_folder=folder,
         export_mode=settings.export_mode,
         unit_scale=unit_scale,
-        objects=[obj.name for obj in objects],
+        objects=exported_object_names(records),
         files=records,
         qc=qc["objects"],
         status=status,

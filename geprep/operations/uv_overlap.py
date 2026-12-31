@@ -17,26 +17,6 @@ _BUCKET_SIZES = (4, 8, 16, 32, 64, 128, 256, 512)
 _MAX_SAMPLES_PER_CHUNK = 262_144
 
 
-def fan_triangles(loop_start, loop_total):
-    """Split polygons into triangle fans.
-
-    Returns (triangle_loops, triangle_polygons): the three loop indices of
-    every triangle and the polygon each triangle came from.
-    """
-    loop_start = np.asarray(loop_start, dtype=np.int64)
-    loop_total = np.asarray(loop_total, dtype=np.int64)
-    counts = np.maximum(loop_total - 2, 0)
-
-    polygons = np.repeat(np.arange(len(loop_start)), counts)
-    first = np.cumsum(counts) - counts
-    step = np.arange(len(polygons)) - np.repeat(first, counts)
-
-    base = loop_start[polygons]
-    loops = np.stack((base, base + step + 1, base + step + 2), axis=1)
-
-    return loops, polygons
-
-
 def rasterize_triangles(uv, triangles, resolution=COVERAGE_RESOLUTION):
     """Yield bounded (cell_ids, triangle_ids) chunks inside the 0-1 tile.
 

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-__lazy_modules__ = {"humanize.i18n", "math"}
-
+# Locale activation requires external locale data, which is not vendored here.
 from math import log
 
 from .i18n import _gettext as _

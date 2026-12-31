@@ -5,6 +5,7 @@ across local X (left to right) and local Z (bottom to top), plus a depth
 along local Y. In Blender's front view the front face is at the lowest Y.
 """
 
+import math
 from array import array
 
 from mathutils import Matrix, Vector
@@ -78,6 +79,10 @@ def local_bounds_point(mesh, position, depth="CENTER"):
 
     coordinates = array("f", [0.0]) * (len(mesh.vertices) * 3)
     mesh.vertices.foreach_get("co", coordinates)
+
+    if not all(math.isfinite(value) for value in coordinates):
+        raise ValueError("Mesh has non-finite vertex coordinates")
+
     minimum = [min(coordinates[axis::3]) for axis in range(3)]
     maximum = [max(coordinates[axis::3]) for axis in range(3)]
 

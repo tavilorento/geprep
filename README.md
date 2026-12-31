@@ -519,12 +519,11 @@ geprep/                      the add-on (this is what ends up in the zip)
 ├── auto_load.py             finds and registers every Blender class automatically
 ├── constants.py             add-on id and GitHub details used by the updater
 ├── preferences.py           the Preferences panel
-├── previews.py              loads the icons in resources/
 ├── addon_updater.py         updater engine (vendored)
 ├── addon_updater_ops.py     updater operators and UI (vendored)
 │
 ├── settings/                data stored in the .blend file (property groups)
-│   ├── __init__.py          re-exports the property groups and registers them
+│   ├── __init__.py          registers Scene/Object/WindowManager properties
 │   ├── scene.py             the main `scene.geprep` settings and every option
 │   ├── ui_state.py          expand / collapse state of the panels (not saved)
 │   └── prepare.py, mesh.py, uv.py, materials.py, checker.py,
@@ -555,8 +554,7 @@ geprep/                      the add-on (this is what ends up in the zip)
 │   ├── node_chain.py        encodes and resolves node paths for Show Node
 │   ├── objects.py           selected object lookup and material link helpers
 │   └── progress.py          progress feedback for long operator loops
-├── resources/icons/         icons used by the add-on
-└── vendor/humanize/         third-party library (see below)
+└── vendor/humanize/         third-party library (see README.md in vendor/)
 
 geprep_batch.py              headless checks and clean GLB exports for many files
 build.py                     tests, builds the zip, installs it into a temporary

@@ -218,6 +218,17 @@ def write_json(path, document):
                 temporary.unlink(missing_ok=True)
 
 
+def exported_object_names(records):
+    """Sorted unique object names from file records with status EXPORTED."""
+    names = {
+        str(name)
+        for record in records
+        if record.get("status") == "EXPORTED"
+        for name in record.get("objects", ())
+    }
+    return sorted(names, key=lambda name: (name.casefold(), name))
+
+
 def write_manifest(folder, document):
     """Write ``geprep.manifest.json`` into an export folder."""
     return write_json(Path(folder) / MANIFEST_FILENAME, document)

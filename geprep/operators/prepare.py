@@ -12,11 +12,7 @@ from ..operations.prepare import (
 
 def record_prepare_batch(settings, batch):
     record = settings.prepare_batches.add()
-    record.original_active = batch["original_active"]
     record.view_layer = batch["view_layer"]
-
-    for obj in batch["original_selection"]:
-        record.selection.add().object_ref = obj
 
     for source, duplicate in batch["copies"].items():
         entry = record.entries.add()

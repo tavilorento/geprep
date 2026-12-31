@@ -457,4 +457,19 @@ with tempfile.TemporaryDirectory() as folder:
         ex.os.replace = real_replace
         ex.os.unlink = real_unlink
 
+# ---------------------------------------------------- filename stem edges
+check(ex.glb_file_stem("foo .") == "foo" and ex.glb_file_stem("foo. ") == "foo",
+      "Trailing spaces and dots are both stripped from GLB stems")
+check(
+    ex.glb_file_stem("CONIN$") == "_CONIN$"
+    and ex.glb_file_stem("conout$.bin") == "_conout$.bin"
+    and ex.glb_file_stem("CONOUT$") == "_CONOUT$",
+    "CONIN$ and CONOUT$ reserved names get a prefix",
+)
+long_dot = ex.glb_file_stem("a" * 179 + ".bbbb")
+check(
+    long_dot == "a" * 179 and len(long_dot.encode("utf-8")) <= 180,
+    "Truncation to 180 bytes also strips a trailing dot left at the boundary",
+)
+
 print("ALL EXPORT LOGIC TESTS PASSED")

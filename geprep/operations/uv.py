@@ -9,6 +9,21 @@ from .mesh import apply_mesh_fix
 from .uv_overlap import measure_tile_coverage
 
 
+PREVIEW_MESH_TAG = "geprep_preview_mesh"
+
+
+def cleanup_detached_preview_meshes():
+    """Remove tagged checker preview meshes that no longer have users."""
+    removed = 0
+
+    for mesh in list(bpy.data.meshes):
+        if mesh.users == 0 and mesh.get(PREVIEW_MESH_TAG, False):
+            bpy.data.meshes.remove(mesh)
+            removed += 1
+
+    return removed
+
+
 UV_FINDINGS = (
     ("density", "Outside Density Target"),
     ("outside_tile", "Outside 0–1 Tile"),
@@ -611,9 +626,11 @@ def apply_uv_density(
         target=target,
     )
 
-    return apply_mesh_fix(
+    changed, message = apply_mesh_fix(
         context,
         obj,
         build_fix,
         require_applied_modifiers=False,
     )
+    cleanup_detached_preview_meshes()
+    return changed, message

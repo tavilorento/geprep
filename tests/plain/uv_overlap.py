@@ -1,4 +1,4 @@
-"""Run with plain Python: python tests/uv_overlap.py (needs only numpy)."""
+"""Run with plain Python: python tests/plain/uv_overlap.py (needs only numpy)."""
 
 import importlib.util
 import time
@@ -13,6 +13,22 @@ spec = importlib.util.spec_from_file_location(
 )
 overlap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(overlap)
+
+
+def fan_triangles(loop_start, loop_total):
+    """Test-only triangle fan reference (production uses Blender loop_triangles)."""
+    loop_start = np.asarray(loop_start, dtype=np.int64)
+    loop_total = np.asarray(loop_total, dtype=np.int64)
+    counts = np.maximum(loop_total - 2, 0)
+
+    polygons = np.repeat(np.arange(len(loop_start)), counts)
+    first = np.cumsum(counts) - counts
+    step = np.arange(len(polygons)) - np.repeat(first, counts)
+
+    base = loop_start[polygons]
+    loops = np.stack((base, base + step + 1, base + step + 2), axis=1)
+
+    return loops, polygons
 
 
 def check(condition, message):
@@ -30,13 +46,13 @@ def quad_mesh(rects):
         starts.append(len(uv))
         uv.extend([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
 
-    triangles, polygons = overlap.fan_triangles(starts, [4] * len(rects))
+    triangles, polygons = fan_triangles(starts, [4] * len(rects))
 
     return np.array(uv, float), triangles, polygons
 
 
 # ---- fan_triangles ---------------------------------------------------------
-loops, polys = overlap.fan_triangles([0, 3, 7], [3, 4, 5])
+loops, polys = fan_triangles([0, 3, 7], [3, 4, 5])
 check(
     loops.tolist() == [
         [0, 1, 2],
@@ -47,7 +63,7 @@ check(
     "fan_triangles splits triangle, quad and pentagon correctly",
 )
 check(
-    overlap.fan_triangles([], [])[0].shape == (0, 3),
+    fan_triangles([], [])[0].shape == (0, 3),
     "fan_triangles handles an empty mesh",
 )
 
@@ -119,7 +135,7 @@ for shift in range(6):
         over == [] and abs(coverage - (0.75 + 0.28 ** 2)) < 5e-3,
         f"concave L with a separate island in its notch: correct (first loop {shift})",
     )
-    fan, _ = overlap.fan_triangles([0], [6])
+    fan, _ = fan_triangles([0], [6])
     _, fan_over = overlap.measure_tile_coverage(
         uv, np.vstack((fan, [(6, 7, 8), (6, 8, 9)])), [0] * len(fan) + [1, 1],
     )

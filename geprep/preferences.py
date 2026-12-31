@@ -84,6 +84,7 @@ class GEPREP_Preferences(bpy.types.AddonPreferences):
         button = row.operator(
             "wm.url_open",
             text="GitHub Repository",
+            icon="WORLD",
         )
         button.url = addon_updater_ops.updater.website
 

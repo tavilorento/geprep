@@ -80,7 +80,10 @@ def inspect_mesh_qc(
         message = "Mesh is empty"
     elif significant:
         status = "INSPECT"
-        message = finding_message(labels, counts)
+        message = finding_message(
+            labels,
+            {k: v for k, v in counts.items() if k not in ignored},
+        )
     else:
         status = "PASSED"
         message = ""

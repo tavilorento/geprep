@@ -254,6 +254,10 @@ def raises(function, text, *args):
 
 check(raises(og.local_bounds_point, "no vertices", Mesh(np.zeros((0, 3))), "C"),
       "A mesh without vertices is refused")
+check(raises(og.local_bounds_point, "non-finite", Mesh([(0, 0, 0), (np.nan, 1, 1), (2, 2, 2)]), "C"),
+      "local_bounds_point refuses NaN vertex coordinates before computing bounds")
+check(raises(og.local_bounds_point, "non-finite", Mesh([(0, 0, 0), (np.inf, 1, 1), (2, 2, 2)]), "C"),
+      "local_bounds_point refuses infinity vertex coordinates")
 
 # ------------------------------------------------- moving: the main invariant
 def move(objects, position, depth="CENTER", cursor=None):

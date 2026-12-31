@@ -46,6 +46,7 @@ try:
     )
     from geprep.operations.manifest import (
         build_manifest,
+        exported_object_names,
         write_json,
         write_manifest,
     )
@@ -669,6 +670,10 @@ def process_file(path, input_root, out_root, options, folder=None):
 
         entry["status"] = worst_status(statuses)
 
+        exported_names = exported_object_names(records)
+        if not exported_names and entry["status"] == "PASSED":
+            entry["status"] = "INSPECT"
+
         if entry["status"] == "FAILED":
             if not entry["message"]:
                 entry["message"] = "One or more objects could not be processed"
@@ -682,7 +687,7 @@ def process_file(path, input_root, out_root, options, folder=None):
                     export_folder=folder,
                     export_mode="SEPARATE",
                     unit_scale=unit_scale,
-                    objects=[obj.name for obj in targets],
+                    objects=exported_names,
                     files=records,
                     qc=qc["objects"],
                     status=entry["status"],

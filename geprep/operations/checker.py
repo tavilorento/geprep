@@ -5,7 +5,11 @@ from .direction_checker_pixels import (
     TILE_PIXELS,
     build_direction_checker_pixels,
 )
-from .uv import read_uv_map
+from .uv import (
+    PREVIEW_MESH_TAG,
+    cleanup_detached_preview_meshes,
+    read_uv_map,
+)
 
 # (style, button label, tooltip)
 CHECKER_STYLES = (
@@ -288,6 +292,11 @@ def restore_checker_previews(context, *, objects=None):
                 f"Could not remove unused checker material: {error}"
             )
 
+    try:
+        cleanup_detached_preview_meshes()
+    except Exception as error:
+        errors.append(f"Could not remove detached checker preview mesh: {error}")
+
     return restored, errors
 
 
@@ -388,6 +397,7 @@ def apply_checker_preview(
             stage = "copy mesh for temporary material slot"
             working_mesh = original_mesh.copy()
             working_mesh.use_fake_user = False
+            working_mesh[PREVIEW_MESH_TAG] = True
 
             stage = "assign checker mesh"
             assignment_started = True
