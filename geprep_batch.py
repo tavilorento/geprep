@@ -41,6 +41,7 @@ try:
         ExportBlockedError,
         export_glb_job,
         export_unit_scale,
+        plan_batch_folders,
         plan_glb_files,
     )
     from geprep.operations.manifest import (
@@ -268,16 +269,46 @@ def scan_inputs(input_root, out_root):
     return paths
 
 
-def output_folder_for(path, input_root, out_root):
-    """Create the output folder for one input.
+def safe_log_text(value):
+    """Escape newlines and other line separators in human-logged text."""
+    return str(value).translate(_LOG_LINE_BREAKS)
 
-    The folder keeps the input's relative location and is named after the
-    file and its format, so crate.blend and crate.glb never share a folder:
-    crate.blend -> crate_blend, crate.glb -> crate_glb.
-    """
+
+_LOG_LINE_BREAKS = str.maketrans({
+    "\n": "\\n",
+    "\r": "\\r",
+    "\v": "\\v",
+    "\f": "\\f",
+    "\x1c": "\\x1c",
+    "\x1d": "\\x1d",
+    "\x1e": "\\x1e",
+    "\x85": "\\x85",
+    "\u2028": "\\u2028",
+    "\u2029": "\\u2029",
+})
+
+
+def plan_output_folders(paths, input_root, out_root):
+    """Pre-compute every input's output folder deterministically, without I/O."""
+    relative_map = plan_batch_folders(
+        path.relative_to(input_root) for path in paths
+    )
+    folders = {
+        path: out_root / relative_map[path.relative_to(input_root)]
+        for path in paths
+    }
+    resolved_keys = [folder.resolve().as_posix().casefold() for folder in folders.values()]
+
+    if len(set(resolved_keys)) != len(folders):
+        raise BatchError("Batch output folders are not unique")
+
+    return folders
+
+
+def output_folder_for(path, input_root, out_root):
+    """Create one standalone output folder (batch runs pre-compute all of them)."""
     relative = path.relative_to(input_root)
-    kind = path.suffix.casefold().lstrip(".")
-    folder = out_root / relative.parent / f"{path.stem}_{kind}"
+    folder = out_root / plan_batch_folders([relative])[relative]
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -344,14 +375,8 @@ def fixes_need_inspect(fix_records):
     )
 
 
-def export_object(obj, folder, unit_scale):
-    """Export one object and return its report record."""
-    destination = plan_glb_files(
-        [obj],
-        str(folder),
-        "SEPARATE",
-        "",
-    )[0][0]
+def export_object(obj, destination, unit_scale):
+    """Export one object to its pre-planned destination and return its record."""
     record = {
         "path": destination,
         "objects": [obj.name],
@@ -383,7 +408,7 @@ def export_object(obj, folder, unit_scale):
     return record
 
 
-def process_file(path, input_root, out_root, options):
+def process_file(path, input_root, out_root, options, folder=None):
     """Process one asset and return its entry for qc_report.json."""
     entry = {
         "source": path.resolve().as_posix(),
@@ -414,7 +439,12 @@ def process_file(path, input_root, out_root, options):
             entry["message"] = "No mesh objects found in the active view layer"
             return entry
 
-        folder = output_folder_for(path, input_root, out_root)
+        if folder is None:
+            folder = output_folder_for(path, input_root, out_root)
+        else:
+            folder = Path(folder)
+            folder.mkdir(parents=True, exist_ok=True)
+
         entry["output_folder"] = folder.resolve().as_posix()
         settings = scene.geprep
         failed_objects = set()
@@ -441,23 +471,25 @@ def process_file(path, input_root, out_root, options):
         )
         entry["qc"] = qc["objects"]
         records = []
+        jobs = plan_glb_files(targets, str(folder), "SEPARATE", "")
+        destinations = {
+            members[0].name: destination
+            for destination, members in jobs
+        }
 
         for obj in targets:
+            destination = destinations[obj.name]
+
             if obj.name in failed_objects:
                 records.append({
-                    "path": plan_glb_files(
-                        [obj],
-                        str(folder),
-                        "SEPARATE",
-                        "",
-                    )[0][0],
+                    "path": destination,
                     "objects": [obj.name],
                     "status": "FAILED",
                     "message": "A safe fix failed, so the object was not exported",
                     "size": None,
                 })
             else:
-                records.append(export_object(obj, folder, unit_scale))
+                records.append(export_object(obj, destination, unit_scale))
 
         entry["files"] = records
         statuses = [qc["status"]]
@@ -525,24 +557,35 @@ def main():
     out_root.mkdir(parents=True, exist_ok=True)
     ensure_addon()
     module = sys.modules.get("geprep")
-    print(f"GEPrep: {getattr(module, '__file__', 'unknown')}")
+    print(f"GEPrep: {safe_log_text(getattr(module, '__file__', 'unknown'))}")
 
     inputs = scan_inputs(input_root, out_root)
 
     if not inputs:
         raise BatchError(
-            f"No .glb, .gltf, .fbx or .blend files found in {input_root}"
+            f"No .glb, .gltf, .fbx or .blend files found in {safe_log_text(input_root)}"
         )
+
+    output_folders = plan_output_folders(inputs, input_root, out_root)
 
     print(f"GEPrep batch: {len(inputs)} file(s)")
     entries = []
 
     for path in inputs:
-        print(f"\n=== {path.relative_to(input_root).as_posix()} ===")
-        entry = process_file(path, input_root, out_root, options)
+        print(f"\n=== {safe_log_text(path.relative_to(input_root).as_posix())} ===")
+        entry = process_file(
+            path,
+            input_root,
+            out_root,
+            options,
+            folder=output_folders[path],
+        )
         entries.append(entry)
-        detail = f" - {entry['message']}" if entry["message"] else ""
-        print(f"{entry['status']}: {entry['source_rel']}{detail}")
+        detail = f" - {safe_log_text(entry['message'])}" if entry["message"] else ""
+        print(
+            f"{entry['status']}: "
+            f"{safe_log_text(entry['source_rel'])}{detail}"
+        )
 
     summary = {
         status: sum(entry["status"] == status for entry in entries)
@@ -567,7 +610,7 @@ def main():
         f"\n{summary['PASSED']} passed, {summary['INSPECT']} to inspect, "
         f"{summary['FAILED']} failed"
     )
-    print(f"Wrote {report_path.resolve().as_posix()}")
+    print(f"Wrote {safe_log_text(report_path.resolve().as_posix())}")
     result = {
         "passed": summary["PASSED"],
         "inspect": summary["INSPECT"],
@@ -589,7 +632,7 @@ if __name__ == "__main__":
     try:
         main()
     except BatchError as error:
-        print(f"\nBATCH STOPPED: {error}")
+        print(f"\nBATCH STOPPED: {safe_log_text(error)}")
         sys.exit(1)
     except Exception:
         traceback.print_exc()

@@ -85,7 +85,8 @@ def clear_scene():
 def run_batch(repo, input_folder, out_folder, *options):
     command = [
         bpy.app.binary_path,
-        "-b",
+        "--background",
+        "--factory-startup",
         "--python",
         str(repo / "geprep_batch.py"),
         "--",

@@ -11,6 +11,7 @@ import struct
 import sys
 import tempfile
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "geprep")
@@ -319,5 +320,35 @@ try:
 except ex.ExportBlockedError as error:
     check("not a mesh" in str(error),
           "A blocked object raises the expected-refusal error without a window")
+
+# ---------------------------------------------------- batch output folders
+normal = ex.plan_batch_folders([Path("crate.glb"), Path("crate.blend")])
+check(
+    normal[Path("crate.glb")] == Path("crate_glb")
+    and normal[Path("crate.blend")] == Path("crate_blend"),
+    "Normal batch folders keep the <stem>_<format> layout",
+)
+
+case_inputs = [Path("asset.glb"), Path("asset.GLB")]
+forward = ex.plan_batch_folders(case_inputs)
+reverse = ex.plan_batch_folders(list(reversed(case_inputs)))
+case_folders = list(forward.values())
+check(
+    forward == reverse
+    and len({p.as_posix().casefold() for p in case_folders}) == 2,
+    "asset.glb and asset.GLB get distinct deterministic folders regardless of input order",
+)
+
+stem_case = ex.plan_batch_folders([Path("Crate.glb"), Path("crate.glb")])
+check(
+    len({p.as_posix().casefold() for p in stem_case.values()}) == 2,
+    "Case-only stem differences get distinct case-insensitive output folders",
+)
+
+nested = ex.plan_batch_folders([Path("Sub/a.glb"), Path("sub/a.glb")])
+check(
+    len({p.as_posix().casefold() for p in nested.values()}) == 2,
+    "Case-only parent folder differences also stay unique",
+)
 
 print("ALL EXPORT LOGIC TESTS PASSED")

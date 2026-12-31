@@ -4,7 +4,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import sys
 import tempfile
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -259,5 +261,207 @@ with tempfile.TemporaryDirectory() as folder:
         == str(mac_new),
         "macOS .app versions sort numerically, so 5.10 beats 5.9 and 5.3",
     )
+
+# ------------------------------------------------- hostile manifest hardening
+with tempfile.TemporaryDirectory() as folder:
+    hroot = Path(folder).resolve()
+    hexports = hroot / "exports"
+    hexports.mkdir()
+    hmanifest_dir = hroot / "manifests"
+    hmanifest_dir.mkdir()
+
+    good_local = hmanifest_dir / "Local.glb"
+    good_local.write_bytes(b"local")
+    other_in_base = hexports / "Other.glb"
+    other_in_base.write_bytes(b"other")
+
+    outside_dir = hroot / "outside"
+    outside_dir.mkdir()
+    outside_glb = outside_dir / "Outside.glb"
+    outside_glb.write_bytes(b"outside")
+
+    inside_txt = hexports / "notes.txt"
+    inside_txt.write_text("not a glb", encoding="utf-8")
+
+    outside_link = hmanifest_dir / "Linked.glb"
+    try:
+        outside_link.symlink_to(outside_glb)
+    except OSError:
+        outside_link = None
+
+    def rejects_load(label, raw_text):
+        p = hroot / f"hostile_{abs(hash(label))}.json"
+        p.write_text(raw_text, encoding="utf-8")
+        try:
+            bridge.load_manifest(p)
+        except (TypeError, ValueError):
+            check(True, label)
+        else:
+            raise AssertionError(f"load_manifest accepted {label}")
+
+    base_json = {"schema_version": 1, "files": []}
+    for bad_version in (True, False, 0, -1, None, "1"):
+        doc = dict(base_json, schema_version=bad_version)
+        rejects_load(
+            f"load_manifest rejects schema_version {bad_version!r}",
+            json.dumps(doc),
+        )
+
+    for bad_files in (None, {}, "x", [1], [None]):
+        doc = {"schema_version": 1, "files": bad_files}
+        rejects_load(
+            f"load_manifest rejects files={bad_files!r}",
+            json.dumps(doc),
+        )
+
+    rejects_load(
+        "load_manifest rejects missing schema_version",
+        json.dumps({"files": []}),
+    )
+    rejects_load(
+        "load_manifest rejects missing files",
+        json.dumps({"schema_version": 1}),
+    )
+
+    for constant in ("NaN", "Infinity", "-Infinity"):
+        rejects_load(
+            f"load_manifest rejects {constant} token",
+            '{"schema_version": 1, "unit_scale": ' + constant + ', "files": []}',
+        )
+
+    for bad_entry in (
+        {"path": 123, "status": "EXPORTED"},
+        {"path": True, "status": "EXPORTED"},
+        {"path": "bad\x00name.glb", "status": "EXPORTED"},
+        {"rel": "bad\x00name.glb", "status": "EXPORTED"},
+        {"rel": 42, "status": "EXPORTED"},
+        {"path": "/tmp/x.glb", "status": 7},
+    ):
+        rejects_load(
+            f"load_manifest rejects bad entry {bad_entry!r}",
+            json.dumps({"schema_version": 1, "files": [bad_entry]}),
+        )
+
+    for bad_rel in (
+        "\x00bad.glb",
+        "bad\x00.glb",
+        "C:/evil.glb",
+        "C:evil.glb",
+        "D:\\evil.glb",
+        "\\\\server\\share\\x.glb",
+        123,
+        True,
+    ):
+        check(
+            bridge.clean_relative(bad_rel) is None
+            and bridge.resolve_inside(hexports, bad_rel) is None,
+            f"clean_relative/resolve_inside refuse {bad_rel!r}",
+        )
+
+    hostile_resolve = {
+        "schema_version": 1,
+        "export_folder": str(hexports),
+        "files": [
+            {"path": str(outside_glb), "status": "EXPORTED"},
+            {"path": "/etc/hostname", "status": "EXPORTED"},
+            {"path": 123, "status": "EXPORTED"},
+            {"path": "bad\x00.glb", "status": "EXPORTED"},
+            {"rel": "bad\x00.glb", "status": "EXPORTED"},
+            {"rel": str(other_in_base), "status": "EXPORTED"},
+            {"rel": "notes.txt", "status": "EXPORTED"},
+            {"path": str(other_in_base), "status": "SKIPPED"},
+            {"path": str(other_in_base)},
+            {"rel": "C:/evil.glb", "status": "EXPORTED"},
+            {"rel": "../outside/Outside.glb", "status": "EXPORTED"},
+        ] + (
+            [{"rel": "Linked.glb", "status": "EXPORTED"}]
+            if outside_link is not None
+            else []
+        ),
+    }
+    check(
+        bridge.resolve_glb_files(hostile_resolve, manifest_dir=hmanifest_dir) == [],
+        "resolve_glb_files refuses foreign paths, non-GLB, NUL, non-EXPORTED, bad status and symlink escapes",
+    )
+
+    preferred = {
+        "schema_version": 1,
+        "export_folder": str(hexports),
+        "files": [
+            {
+                "path": str(other_in_base),
+                "rel": "Local.glb",
+                "status": "EXPORTED",
+            }
+        ],
+    }
+    check(
+        bridge.resolve_glb_files(preferred, manifest_dir=hmanifest_dir)
+        == [good_local.resolve()],
+        "manifest_dir + rel is preferred over a different absolute path inside another base",
+    )
+
+    # Fake Unreal import API to verify replace_existing defaults and flags.
+    created_tasks = []
+
+    class FakeTask:
+        def __init__(self):
+            self.imported_object_paths = []
+            created_tasks.append(self)
+
+    fake_unreal = types.ModuleType("unreal")
+    fake_unreal.AssetImportTask = FakeTask
+
+    class FakeTools:
+        def import_asset_tasks(self, tasks):
+            for task in tasks:
+                task.imported_object_paths.append(
+                    "/Game/GEPrep/" + Path(task.filename).stem
+                )
+
+    fake_unreal.AssetToolsHelpers = types.SimpleNamespace(
+        get_asset_tools=lambda: FakeTools()
+    )
+    previous_unreal = sys.modules.get("unreal")
+    sys.modules["unreal"] = fake_unreal
+
+    try:
+        bridge.import_glb_files([str(good_local)])
+        check(
+            created_tasks[-1].replace_existing is False
+            and created_tasks[-1].save is True,
+            "import_glb_files defaults replace_existing to False",
+        )
+
+        bridge.import_glb_files([str(good_local)], replace_existing=True)
+        check(
+            created_tasks[-1].replace_existing is True,
+            "import_glb_files honors explicit replace_existing=True",
+        )
+
+        manifest_doc = {
+            "schema_version": 1,
+            "files": [
+                {"rel": "Local.glb", "status": "EXPORTED"},
+                {"path": str(outside_glb), "status": "EXPORTED"},
+            ],
+        }
+        mp = hmanifest_dir / "geprep.manifest.json"
+        mp.write_text(json.dumps(manifest_doc), encoding="utf-8")
+
+        before = len(created_tasks)
+        bridge.import_manifest(mp)
+        new_tasks = created_tasks[before:]
+        check(
+            len(new_tasks) == 1
+            and new_tasks[0].filename == str(good_local.resolve())
+            and new_tasks[0].replace_existing is False,
+            "import_manifest defaults replace_existing to False and imports only safe GLBs",
+        )
+    finally:
+        if previous_unreal is None:
+            sys.modules.pop("unreal", None)
+        else:
+            sys.modules["unreal"] = previous_unreal
 
 print("ALL UNREAL BRIDGE TESTS PASSED")

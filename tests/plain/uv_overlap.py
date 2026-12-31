@@ -162,8 +162,9 @@ for trial in range(12):
     triangles = np.arange(count * 3).reshape(count, 3)
 
     for resolution in (32, 48):
-        cells, owners = overlap.rasterize_triangles(uv, triangles, resolution)
-        fast = set(zip(cells.tolist(), owners.tolist()))
+        fast = set()
+        for cells, owners in overlap.rasterize_triangles(uv, triangles, resolution):
+            fast.update(zip(cells.tolist(), owners.tolist()))
 
         if fast != brute(uv, triangles, resolution):
             raise AssertionError(
@@ -175,8 +176,12 @@ print("PASS: matches the brute-force rasterizer on 24 random triangle sets")
 
 # ---- large triangles and many small ones ---------------------------------
 uv = np.array([[-5.0, -5.0], [6.0, -5.0], [0.5, 7.0]])
-cells, owners = overlap.rasterize_triangles(uv, np.array([[0, 1, 2]]), 64)
-check(len(cells) == 64 * 64, "a huge triangle covers the whole clipped tile")
+covered_cells = set()
+for cells, _owners in overlap.rasterize_triangles(
+    uv, np.array([[0, 1, 2]]), 64
+):
+    covered_cells.update(cells.tolist())
+check(len(covered_cells) == 64 * 64, "a huge triangle covers the whole clipped tile")
 
 # ---- speed ----------------------------------------------------------------
 side = 220
@@ -193,5 +198,42 @@ check(
     f"{side * side} quads ({len(tri)} triangles) cover the tile with no false "
     f"overlap ({elapsed:.2f}s)",
 )
+
+# ---- deeply stacked quads stay bounded in memory -------------------------
+try:
+    import resource
+except ImportError:
+    resource = None
+
+stacked_count = 150
+stack_uv, stack_tri, stack_poly = quad_mesh([(0, 0, 1, 1)] * stacked_count)
+overlap.measure_tile_coverage(stack_uv[:8], stack_tri[:2], stack_poly[:2])
+
+peak_before = (
+    resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource else 0
+)
+start = time.time()
+stack_cov, stack_over = overlap.measure_tile_coverage(
+    stack_uv, stack_tri, stack_poly
+)
+stack_elapsed = time.time() - start
+peak_after = (
+    resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource else 0
+)
+
+check(
+    abs(stack_cov - 1.0) < 1e-6 and stack_over == list(range(stacked_count)),
+    f"{stacked_count} stacked full-tile quads: full coverage and all overlapping "
+    f"polygons reported ({stack_elapsed:.2f}s)",
+)
+
+if resource is not None:
+    # Old list-accumulating rasterization used >3 GB here; fixed grid + chunk
+    # buffers should add well under 512 MB over the process high-water mark.
+    added_kb = peak_after - peak_before
+    check(
+        added_kb < 512 * 1024,
+        f"150 stacked quads peak RSS stays bounded (+{added_kb // 1024} MB)",
+    )
 
 print("ALL UV OVERLAP TESTS PASSED")

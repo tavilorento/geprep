@@ -7,6 +7,7 @@ differently from the originals, so the names are written back into the
 finished file.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -14,6 +15,7 @@ import re
 import shutil
 import struct
 import tempfile
+from pathlib import Path
 
 import bpy
 from mathutils import Matrix
@@ -80,6 +82,61 @@ def default_glb_name():
 def check_export_mode(mode):
     if mode not in {key for key, _, _ in EXPORT_MODES}:
         raise ValueError(f"Unknown export mode: {mode}")
+
+
+def plan_batch_folders(relative_paths):
+    """Map relative input file Paths to unique relative batch output folders.
+
+    Normal names keep the `<stem>_<format>` layout. Any case-insensitive
+    collisions (such as `asset.glb` and `asset.GLB`, or `Crate`/`crate` on
+    a case-insensitive filesystem) get a deterministic short hash of the
+    relative input path, and the result is independent of input order.
+    """
+    inputs = sorted(
+        {Path(path) for path in relative_paths},
+        key=lambda path: (path.as_posix().casefold(), path.as_posix()),
+    )
+    bases = {}
+    groups = {}
+
+    for rel in inputs:
+        kind = rel.suffix.casefold().lstrip(".")
+        base = f"{rel.stem}_{kind}"
+        parent_key = rel.parent.as_posix().casefold()
+        key = (parent_key, base.casefold())
+        bases[rel] = (rel.parent, base)
+        groups.setdefault(key, []).append(rel)
+
+    candidates = {}
+    for _key, members in groups.items():
+        for rel in members:
+            parent, base = bases[rel]
+            if len(members) > 1:
+                digest = hashlib.sha256(
+                    rel.as_posix().encode("utf-8")
+                ).hexdigest()[:8]
+                name = f"{base}_{digest}"
+            else:
+                name = base
+            candidates[rel] = parent / name
+
+    planned = {}
+    used = set()
+
+    for rel in sorted(inputs, key=lambda path: (path.as_posix().casefold(), path.as_posix())):
+        candidate = candidates[rel]
+        name = candidate.name
+        index = 2
+
+        while candidate.as_posix().casefold() in used:
+            candidate = candidate.with_name(f"{name}_{index}")
+            index += 1
+
+        used.add(candidate.as_posix().casefold())
+        planned[rel] = candidate
+
+    assert len(used) == len(inputs), "Batch output folder collision"
+    return planned
 
 
 def plan_glb_files(objects, folder, mode, name):

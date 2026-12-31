@@ -30,6 +30,8 @@ them afterwards.
 | `export_headless.py` | GLB export with no window context, plus the normal windowed path |
 | `manifest.py` | `geprep.manifest.json` fields, paths, QC data, JSON serialization |
 | `batch_cli.py` | `geprep_batch.py` checks, safe fixes, manifests, and exit codes |
+| `batch_hardening.py` | Batch filename/folder collisions, output uniqueness, `GEPREP_RESULT` spoof guard |
+| `registration_rollback.py` | Transactional `register()` rollback, timer cleanup, re-enable cycles |
 | `origin.py` | Set Origin: all positions and depths, children, shape keys, refusals |
 
 Manual checks no script covers: Ctrl+Z after Remove Empty Slots and after

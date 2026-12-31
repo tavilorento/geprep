@@ -288,13 +288,13 @@ blender -b --python geprep_batch.py -- --input <folder> --out <folder> [--fix-sa
 
 ### Batch stdout
 
-The existing human lines are printed for each input, then the summary and the report path. The last line is always one machine-readable line:
+The existing human lines are printed for each input, then the summary and the report path. The script then prints one machine-readable line starting with `GEPREP_RESULT ` (match that prefix; Blender prints its own shutdown banner after the script finishes, and human log paths/messages have newlines escaped):
 
 ```text
 GEPREP_RESULT {"passed":1,"inspect":0,"failed":0,"report":"/work/out/qc_report.json"}
 ```
 
-The prefix is exactly `GEPREP_RESULT `, followed by `json.dumps` output with the keys `passed`, `inspect`, `failed` and `report`. The counts match `summary` in the report, and `report` is the absolute POSIX path of `qc_report.json`. It is printed after the report is written and before the exit code is decided. It is not printed when a `BatchError` or an earlier error stops the run.
+The prefix is exactly `GEPREP_RESULT `, followed by `json.dumps` output with the keys `passed`, `inspect`, `failed` and `report`. The counts match `summary` in the report, and `report` is the absolute POSIX path of `qc_report.json`. It is printed after the report is written and before the exit code is decided. Exactly one line with this prefix is printed on a completed run, and none is printed when a `BatchError` or an earlier error stops the run.
 
 ### Batch exit codes
 
@@ -302,8 +302,9 @@ The prefix is exactly `GEPREP_RESULT `, followed by `json.dumps` output with the
 |------|---------|
 | `0` | The run finished with no `FAILED` inputs. With `--fail-on-inspect`, there must also be no `INSPECT` inputs |
 | `1` | At least one input is `FAILED`, or `--fail-on-inspect` is set and at least one input is `INSPECT`. Also used for a `BatchError` (such as a missing input folder, the same input and output folder, no supported files, or a registration failure) and for an unexpected exception |
+| `2` | Missing or invalid command-line batch arguments (standard `argparse` usage error, with usage text on stderr and no `GEPREP_RESULT` line) |
 
-A `BatchError` prints `BATCH STOPPED: <message>` then exits with code 1. Bad Blender arguments can make Blender return its own nonzero code before the script runs. Missing or invalid batch arguments stop in argparse with a usage error.
+A `BatchError` prints `BATCH STOPPED: <message>` then exits with code 1. Bad Blender arguments can make Blender return its own nonzero code before the script runs. Missing or invalid batch arguments exit with code 2 and a usage error.
 
 ### qc_report.json
 

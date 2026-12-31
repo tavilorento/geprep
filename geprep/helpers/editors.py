@@ -9,6 +9,19 @@ import traceback
 
 import bpy
 
+_ACTIVE_TIMERS = set()
+
+
+def unregister():
+    """Cancel any pending area-ready timers when the add-on is disabled."""
+    for timer in list(_ACTIVE_TIMERS):
+        try:
+            bpy.app.timers.unregister(timer)
+        except (ValueError, RuntimeError):
+            pass
+
+    _ACTIVE_TIMERS.clear()
+
 
 def find_area(context, area_type, accept=None):
     """Return (window, area) of the first matching editor, current window first."""
@@ -76,13 +89,19 @@ def run_when_ready(window, area, callback, *, tries=40, interval=0.05):
         )
 
         if found is None:
+            _ACTIVE_TIMERS.discard(step)
             return None
 
         region = next((r for r in found.regions if r.type == "WINDOW"), None)
 
         if region is None or region.width <= 1 or region.height <= 1:
             left[0] -= 1
-            return interval if left[0] > 0 else None
+
+            if left[0] <= 0:
+                _ACTIVE_TIMERS.discard(step)
+                return None
+
+            return interval
 
         try:
             with bpy.context.temp_override(
@@ -95,9 +114,16 @@ def run_when_ready(window, area, callback, *, tries=40, interval=0.05):
         except Exception:
             traceback.print_exc()
 
+        _ACTIVE_TIMERS.discard(step)
         return None
 
-    bpy.app.timers.register(step, first_interval=interval)
+    _ACTIVE_TIMERS.add(step)
+
+    try:
+        bpy.app.timers.register(step, first_interval=interval)
+    except Exception:
+        _ACTIVE_TIMERS.discard(step)
+        raise
 
 
 def show_uv_editor(context, *, frame_selected=False):
