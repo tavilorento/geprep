@@ -23,6 +23,7 @@
 Implements draw calls, popups, and operators that use the addon_updater.
 """
 from datetime import datetime
+import fnmatch
 import os
 import traceback
 
@@ -1250,10 +1251,11 @@ def select_link_function(self, tag):
     # -- Default, universal case (and is the only option for GitLab/Bitbucket)
     link = tag["zipball_url"]  # fallback
 
-    # Prefer the zip attached to the release: GitHub's source zip nests the
-    # add-on in an extra folder.
+    # Prefer this add-on's zip asset: GitHub's source zip nests the add-on in
+    # an extra folder, and other attached zips belong to different add-ons.
+    pattern = f"{constants.ADDON_ID}-*.zip"
     for asset in tag.get("assets", []):
-        if asset.get("name", "").endswith(".zip"):
+        if fnmatch.fnmatch(asset.get("name", ""), pattern):
             link = asset["browser_download_url"]
             break
 
@@ -1365,7 +1367,8 @@ def register(bl_info):
     # update. If a pattern file is not found in new update, no action is taken
     # NOTE: This does NOT delete anything proactively, rather only defines what
     # is allowed to be overwritten during an update execution.
-    updater.overwrite_patterns = ["*.png", "*.jpg", "README.md", "LICENSE.txt"]
+    updater.overwrite_patterns = [
+        "*.png", "*.jpg", "*.blend", "README.md", "LICENSE", "LICENSE.txt"]
     # updater.overwrite_patterns = []
     # other examples:
     # ["*"] means ALL files/folders will be overwritten by update, was the
