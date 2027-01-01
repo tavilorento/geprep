@@ -23,6 +23,7 @@
 Implements draw calls, popups, and operators that use the addon_updater.
 """
 from datetime import datetime
+import fnmatch
 import os
 import traceback
 
@@ -53,6 +54,23 @@ except Exception as e:
             self.error = None
             self.error_msg = None
             self.async_checking = None
+            self.auto_reload_post_update = False
+            self.manual_only = False
+            self.show_popups = False
+            self.stage_path = ""
+
+        def run_update_async(self, force=False, revert_tag=None, clean=False,
+                             callback=None):
+            return False
+
+        def set_updater_json(self):
+            return {}
+
+        def stop_async_check_update(self):
+            pass
+
+        def shutdown_async(self):
+            pass
 
         def clear_state(self):
             self.addon = None
@@ -245,16 +263,13 @@ class AddonUpdaterInstallPopup(bpy.types.Operator):
                 updater.ignore_update()
                 return {'FINISHED'}
 
-            res = updater.run_update(force=False,
-                                     callback=post_update_callback,
-                                     clean=self.clean_install)
-
-            # Should return 0, if not something happened.
-            if updater.verbose:
-                if res == 0:
-                    print("Updater returned successful")
-                else:
-                    print("Updater returned {}, error occurred".format(res))
+            started = updater.run_update_async(force=False,
+                                               callback=post_update_callback,
+                                               clean=self.clean_install)
+            if not started:
+                self.report({'INFO'}, "Update already in progress")
+            elif updater.verbose:
+                print("Updater download/install started in background")
         elif updater.update_ready is None:
             _ = updater.check_for_update(now=True)
 
@@ -329,16 +344,13 @@ class AddonUpdaterUpdateNow(bpy.types.Operator):
         if updater.update_ready:
             # if it fails, offer to open the website instead
             try:
-                res = updater.run_update(force=False,
-                                         callback=post_update_callback,
-                                         clean=self.clean_install)
-
-                # Should return 0, if not something happened.
-                if updater.verbose:
-                    if res == 0:
-                        print("Updater returned successful")
-                    else:
-                        print("Updater error response: {}".format(res))
+                started = updater.run_update_async(force=False,
+                                                   callback=post_update_callback,
+                                                   clean=self.clean_install)
+                if not started:
+                    self.report({'INFO'}, "Update already in progress")
+                elif updater.verbose:
+                    print("Updater download/install started in background")
             except Exception as expt:
                 updater._error = "Error trying to run update"
                 updater._error_msg = str(expt)
@@ -421,20 +433,16 @@ class AddonUpdaterUpdateTarget(bpy.types.Operator):
         if updater.invalid_updater:
             return {'CANCELLED'}
 
-        res = updater.run_update(
+        started = updater.run_update_async(
             force=False,
             revert_tag=self.target,
             callback=post_update_callback,
             clean=self.clean_install)
-
-        # Should return 0, if not something happened.
-        if res == 0:
-            updater.print_verbose("Updater returned successful")
-        else:
-            updater.print_verbose(
-                "Updater returned {}, , error occurred".format(res))
+        if not started:
+            updater.print_verbose("Update already running, not started")
             return {'CANCELLED'}
 
+        updater.print_verbose("Target update started in background")
         return {'FINISHED'}
 
 
@@ -663,6 +671,38 @@ ran_update_success_popup = False
 # global var for preventing successive calls
 ran_background_check = False
 
+# Tracks the one-shot main-thread auto-check timer registered on register().
+_auto_check_timer_active = False
+
+
+def _auto_check_timer():
+    """Main-thread timer wiring auto_check_update + interval settings."""
+    global _auto_check_timer_active
+    try:
+        if getattr(bpy.app, "background", False) or updater.invalid_updater:
+            return None
+        settings = get_user_preferences(bpy.context)
+        if settings is None:
+            return None
+        _apply_check_interval(settings)
+        if settings.auto_check_update and not ran_background_check:
+            check_for_update_background()
+    except Exception:
+        traceback.print_exc()
+    finally:
+        _auto_check_timer_active = False
+    return None
+
+
+def _remove_handler_idempotent(handlers, handler):
+    if handlers is None:
+        return
+    try:
+        while handler in handlers:
+            handlers.remove(handler)
+    except Exception:
+        pass
+
 
 @persistent
 def updater_run_success_popup_handler(scene):
@@ -726,7 +766,11 @@ def background_update_callback(update_ready):
     if not update_ready:
         return
 
-    # See if we need add to the update handler to trigger the popup.
+    # Never register or draw UI popups in --background mode (main thread only).
+    if getattr(bpy.app, "background", False):
+        return
+
+    # See if we need add to the update handler to trigger the popup (main thread).
     handlers = _update_handlers()
     in_handles = updater_run_install_popup_handler in handlers
 
@@ -770,7 +814,9 @@ def post_update_callback(module_name, res=None):
 
 
 def ui_refresh(update_status):
-    """Redraw the ui once an async thread has completed"""
+    """Redraw the UI once an async thread has completed (main-thread timer)."""
+    if getattr(bpy.app, "background", False):
+        return
     for windowManager in bpy.data.window_managers:
         for window in windowManager.windows:
             for area in window.screen.areas:
@@ -836,12 +882,12 @@ def show_reload_popup():
     """
     if updater.invalid_updater:
         return
-    saved_state = updater.json
+    saved_state = updater.json or {}
     global ran_update_success_popup
 
     has_state = saved_state is not None
     just_updated = "just_updated" in saved_state
-    updated_info = saved_state["just_updated"]
+    updated_info = saved_state.get("just_updated")
 
     if not (has_state and just_updated and updated_info):
         return
@@ -1076,12 +1122,15 @@ def update_settings_ui(self, context, element=None):
 
     row = box.row()
     row.scale_y = 0.7
-    last_check = updater.json["last_check"]
+    last_check = updater.json.get("last_check")
 
     if last_check:
-        checked_at = datetime.fromisoformat(last_check)
-        elapsed = datetime.now() - checked_at
-        row.label(text=f"Last update check: {naturaldelta(elapsed)} ago")
+        try:
+            checked_at = datetime.fromisoformat(str(last_check))
+            elapsed = datetime.now(tz=checked_at.tzinfo) - checked_at
+            row.label(text=f"Last update check: {naturaldelta(elapsed)} ago")
+        except (ValueError, TypeError, OverflowError):
+            row.label(text="Last update check: Unknown")
     else:
         row.label(text="Last update check: Never")
 
@@ -1128,11 +1177,11 @@ def update_settings_ui_condensed(self, context, element=None):
 
     row = element.row()
     row.scale_y = 0.7
-    last_check = updater.json["last_check"]
+    last_check = updater.json.get("last_check")
     if updater.error is not None and updater.error_msg is not None:
         row.label(text=updater.error_msg)
-    elif last_check != "" and last_check is not None:
-        last_check = last_check[0: last_check.index(".")]
+    elif last_check:
+        last_check = str(last_check).split(".", 1)[0]
         row.label(text="Last check: " + last_check)
     else:
         row.label(text="Last check: Never")
@@ -1202,10 +1251,11 @@ def select_link_function(self, tag):
     # -- Default, universal case (and is the only option for GitLab/Bitbucket)
     link = tag["zipball_url"]  # fallback
 
-    # Prefer the zip attached to the release: GitHub's source zip nests the
-    # add-on in an extra folder.
+    # Prefer this add-on's zip asset: GitHub's source zip nests the add-on in
+    # an extra folder, and other attached zips belong to different add-ons.
+    pattern = f"{constants.ADDON_ID}-*.zip"
     for asset in tag.get("assets", []):
-        if asset.get("name", "").endswith(".zip"):
+        if fnmatch.fnmatch(asset.get("name", ""), pattern):
             link = asset["browser_download_url"]
             break
 
@@ -1317,7 +1367,8 @@ def register(bl_info):
     # update. If a pattern file is not found in new update, no action is taken
     # NOTE: This does NOT delete anything proactively, rather only defines what
     # is allowed to be overwritten during an update execution.
-    updater.overwrite_patterns = ["*.png", "*.jpg", "README.md", "LICENSE.txt"]
+    updater.overwrite_patterns = [
+        "*.png", "*.jpg", "*.blend", "README.md", "LICENSE", "LICENSE.txt"]
     # updater.overwrite_patterns = []
     # other examples:
     # ["*"] means ALL files/folders will be overwritten by update, was the
@@ -1418,6 +1469,10 @@ def register(bl_info):
     # blender crashes).
     updater.auto_reload_post_update = False
 
+    # Load updater JSON state once on register (merges defaults / recovers).
+    if hasattr(updater, "set_updater_json"):
+        updater.set_updater_json()
+
     # The register line items for all operators/panels.
     # If using bpy.utils.register_module(__name__) to register elsewhere
     # in the addon, delete these lines (also from unregister).
@@ -1427,24 +1482,75 @@ def register(bl_info):
         # Comment out this line if using bpy.utils.register_module(__name__)
         bpy.utils.register_class(cls)
 
+    # Wire auto_check_update cleanly via a main-thread timer (never background).
+    global _auto_check_timer_active
+    timers = getattr(bpy.app, "timers", None)
+    if (timers is not None and not getattr(bpy.app, "background", False)
+            and not _auto_check_timer_active):
+        try:
+            timers.register(_auto_check_timer, first_interval=1.0,
+                            persistent=True)
+            _auto_check_timer_active = True
+        except TypeError:
+            timers.register(_auto_check_timer, first_interval=1.0)
+            _auto_check_timer_active = True
+
     # Special situation: we just updated the addon, show a popup to tell the
     # user it worked. Could enclosed in try/catch in case other issues arise.
     show_reload_popup()
 
 
 def unregister():
+    global ran_auto_check_install_popup, ran_update_success_popup
+    global ran_background_check, _auto_check_timer_active
+
+    # 1. Unregister our main-thread timers first so no callback fires later.
+    timers = getattr(bpy.app, "timers", None)
+    if timers is not None:
+        for timer_fn in (_auto_check_timer, getattr(updater, "_timer_callback", None)):
+            if timer_fn is None:
+                continue
+            try:
+                is_registered = getattr(timers, "is_registered", None)
+                if is_registered is None or is_registered(timer_fn):
+                    timers.unregister(timer_fn)
+            except Exception:
+                pass
+    _auto_check_timer_active = False
+
+    # 2. Stop async checks / updates and drop queued worker callbacks.
+    for method_name in ("stop_async_check_update", "shutdown_async"):
+        method = getattr(updater, method_name, None)
+        if callable(method):
+            try:
+                method()
+            except Exception:
+                traceback.print_exc()
+
+    # 3. Idempotently remove popup handlers (safe when never added or re-run).
+    try:
+        update_list = _update_handlers()
+    except Exception:
+        update_list = None
+    load_post = getattr(getattr(bpy.app, "handlers", None), "load_post", None)
+    for handler in (updater_run_install_popup_handler,
+                    updater_run_success_popup_handler):
+        for handlers in (update_list, load_post):
+            _remove_handler_idempotent(handlers, handler)
+
+    # 4. Unregister each class in its own guarded block.
     for cls in reversed(classes):
-        # Comment out this line if using bpy.utils.unregister_module(__name__).
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            traceback.print_exc()
 
-    # Clear global vars since they may persist if not restarting blender.
-    updater.clear_state()  # Clear internal vars, avoids reloading oddities.
+    # 5. Clear global vars since they may persist if not restarting blender.
+    try:
+        updater.clear_state()
+    except Exception:
+        traceback.print_exc()
 
-    global ran_auto_check_install_popup
     ran_auto_check_install_popup = False
-
-    global ran_update_success_popup
     ran_update_success_popup = False
-
-    global ran_background_check
     ran_background_check = False

@@ -254,6 +254,10 @@ def raises(function, text, *args):
 
 check(raises(og.local_bounds_point, "no vertices", Mesh(np.zeros((0, 3))), "C"),
       "A mesh without vertices is refused")
+check(raises(og.local_bounds_point, "non-finite", Mesh([(0, 0, 0), (np.nan, 1, 1), (2, 2, 2)]), "C"),
+      "local_bounds_point refuses NaN vertex coordinates before computing bounds")
+check(raises(og.local_bounds_point, "non-finite", Mesh([(0, 0, 0), (np.inf, 1, 1), (2, 2, 2)]), "C"),
+      "local_bounds_point refuses infinity vertex coordinates")
 
 # ------------------------------------------------- moving: the main invariant
 def move(objects, position, depth="CENTER", cursor=None):
@@ -371,6 +375,111 @@ check(all(np.allclose(obj.data.coordinates, c) and np.allclose(obj.location.v, l
           for obj, (c, l, p) in zip(objects, saved)),
       "A failure part way through restores every mesh, location and parent inverse")
 check(unchanged(before, objects), "...and the scene looks exactly as before, matrices included")
+
+
+# ------------------------------------------- multi-step rollback failure
+class RollbackObj(Obj):
+    def __init__(self, *args, **kwargs):
+        self.fail_location_restore = False
+        self.location_attempts = 0
+        super().__init__(*args, **kwargs)
+
+    def __setattr__(self, key, value):
+        if key == "location" and self.__dict__.get("fail_location_restore"):
+            raise RuntimeError("location rollback blocked")
+        super().__setattr__(key, value)
+
+
+class InverseChild(RollbackObj):
+    def __init__(self, *args, **kwargs):
+        self.inverse_attempts = 0
+        super().__init__(*args, **kwargs)
+
+    def __setattr__(self, key, value):
+        if key == "matrix_parent_inverse" and hasattr(self, "inverse_attempts"):
+            self.inverse_attempts += 1
+        super().__setattr__(key, value)
+
+
+REGISTRY.clear()
+r1, r2, r3 = (RollbackObj(name, Mesh(BOX)) for name in ("R1", "R2", "R3"))
+child = InverseChild("Kid", Mesh(BOX), parent=r1, parent_inverse=odd_inverse)
+for o in (r1, r2, r3):
+    o.location_attempts = 0
+
+transform_calls = {}
+for m in (r1.data, r2.data, r3.data):
+    transform_calls[m] = [0, False]
+    orig_transform = m.transform
+
+    def tracked_transform(matrix, shape_keys=False, _m=m, _orig=orig_transform):
+        transform_calls[_m][0] += 1
+        if transform_calls[_m][1]:
+            raise RuntimeError("inverse transform blocked")
+        return _orig(matrix, shape_keys=shape_keys)
+
+    m.transform = tracked_transform
+
+real_view_update = context.view_layer.update
+view_update_calls = [0]
+
+
+def flaky_view_update():
+    view_update_calls[0] += 1
+    raise RuntimeError("view update rollback blocked")
+
+
+context.view_layer.update = flaky_view_update
+
+
+# Fail on R2's first mesh update (R1 and R2 both shifted), arming rollback faults.
+def arm_and_fail():
+    r1.fail_location_restore = True
+    transform_calls[r1.data][1] = True
+    raise RuntimeError("forward update failed")
+
+
+r2.data.update = arm_and_fail
+# Track location assignment attempts via counters on r1.
+r1_attempts = [0]
+orig_setattr = RollbackObj.__setattr__
+
+
+def counting_setattr(self, key, value):
+    if key == "location" and self is r1:
+        r1_attempts[0] += 1
+    orig_setattr(self, key, value)
+
+
+RollbackObj.__setattr__ = counting_setattr
+
+multi_recovered = None
+inv_before = child.inverse_attempts
+try:
+    move([r1, r2, r3], "C", "CENTER")
+except Exception as error:
+    multi_recovered = error
+finally:
+    RollbackObj.__setattr__ = orig_setattr
+    context.view_layer.update = real_view_update
+
+check(
+    isinstance(multi_recovered, og.OriginRecoveryError)
+    and "Use Undo" in str(multi_recovered),
+    "Multi-step rollback failure raises OriginRecoveryError with Use Undo",
+)
+check(
+    r1_attempts[0] >= 2
+    and transform_calls[r1.data][0] >= 2
+    and transform_calls[r2.data][0] >= 1
+    and child.inverse_attempts >= inv_before + 2
+    and view_update_calls[0] >= 1,
+    "Every independent rollback step is attempted despite sibling failures",
+)
+check(
+    all(word in str(multi_recovered) for word in ("location of R1", "mesh of R1", "view layer update")),
+    "OriginRecoveryError collects all recovery error messages together",
+)
 
 
 # ------------------------------------------------------------- blockers

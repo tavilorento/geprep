@@ -1,4 +1,4 @@
-"""Run with plain Python: python tests/uv_overlap.py (needs only numpy)."""
+"""Run with plain Python: python tests/plain/uv_overlap.py (needs only numpy)."""
 
 import importlib.util
 import time
@@ -13,6 +13,22 @@ spec = importlib.util.spec_from_file_location(
 )
 overlap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(overlap)
+
+
+def fan_triangles(loop_start, loop_total):
+    """Test-only triangle fan reference (production uses Blender loop_triangles)."""
+    loop_start = np.asarray(loop_start, dtype=np.int64)
+    loop_total = np.asarray(loop_total, dtype=np.int64)
+    counts = np.maximum(loop_total - 2, 0)
+
+    polygons = np.repeat(np.arange(len(loop_start)), counts)
+    first = np.cumsum(counts) - counts
+    step = np.arange(len(polygons)) - np.repeat(first, counts)
+
+    base = loop_start[polygons]
+    loops = np.stack((base, base + step + 1, base + step + 2), axis=1)
+
+    return loops, polygons
 
 
 def check(condition, message):
@@ -30,13 +46,13 @@ def quad_mesh(rects):
         starts.append(len(uv))
         uv.extend([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
 
-    triangles, polygons = overlap.fan_triangles(starts, [4] * len(rects))
+    triangles, polygons = fan_triangles(starts, [4] * len(rects))
 
     return np.array(uv, float), triangles, polygons
 
 
 # ---- fan_triangles ---------------------------------------------------------
-loops, polys = overlap.fan_triangles([0, 3, 7], [3, 4, 5])
+loops, polys = fan_triangles([0, 3, 7], [3, 4, 5])
 check(
     loops.tolist() == [
         [0, 1, 2],
@@ -47,7 +63,7 @@ check(
     "fan_triangles splits triangle, quad and pentagon correctly",
 )
 check(
-    overlap.fan_triangles([], [])[0].shape == (0, 3),
+    fan_triangles([], [])[0].shape == (0, 3),
     "fan_triangles handles an empty mesh",
 )
 
@@ -119,7 +135,7 @@ for shift in range(6):
         over == [] and abs(coverage - (0.75 + 0.28 ** 2)) < 5e-3,
         f"concave L with a separate island in its notch: correct (first loop {shift})",
     )
-    fan, _ = overlap.fan_triangles([0], [6])
+    fan, _ = fan_triangles([0], [6])
     _, fan_over = overlap.measure_tile_coverage(
         uv, np.vstack((fan, [(6, 7, 8), (6, 8, 9)])), [0] * len(fan) + [1, 1],
     )
@@ -162,8 +178,9 @@ for trial in range(12):
     triangles = np.arange(count * 3).reshape(count, 3)
 
     for resolution in (32, 48):
-        cells, owners = overlap.rasterize_triangles(uv, triangles, resolution)
-        fast = set(zip(cells.tolist(), owners.tolist()))
+        fast = set()
+        for cells, owners in overlap.rasterize_triangles(uv, triangles, resolution):
+            fast.update(zip(cells.tolist(), owners.tolist()))
 
         if fast != brute(uv, triangles, resolution):
             raise AssertionError(
@@ -175,8 +192,12 @@ print("PASS: matches the brute-force rasterizer on 24 random triangle sets")
 
 # ---- large triangles and many small ones ---------------------------------
 uv = np.array([[-5.0, -5.0], [6.0, -5.0], [0.5, 7.0]])
-cells, owners = overlap.rasterize_triangles(uv, np.array([[0, 1, 2]]), 64)
-check(len(cells) == 64 * 64, "a huge triangle covers the whole clipped tile")
+covered_cells = set()
+for cells, _owners in overlap.rasterize_triangles(
+    uv, np.array([[0, 1, 2]]), 64
+):
+    covered_cells.update(cells.tolist())
+check(len(covered_cells) == 64 * 64, "a huge triangle covers the whole clipped tile")
 
 # ---- speed ----------------------------------------------------------------
 side = 220
@@ -193,5 +214,42 @@ check(
     f"{side * side} quads ({len(tri)} triangles) cover the tile with no false "
     f"overlap ({elapsed:.2f}s)",
 )
+
+# ---- deeply stacked quads stay bounded in memory -------------------------
+try:
+    import resource
+except ImportError:
+    resource = None
+
+stacked_count = 150
+stack_uv, stack_tri, stack_poly = quad_mesh([(0, 0, 1, 1)] * stacked_count)
+overlap.measure_tile_coverage(stack_uv[:8], stack_tri[:2], stack_poly[:2])
+
+peak_before = (
+    resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource else 0
+)
+start = time.time()
+stack_cov, stack_over = overlap.measure_tile_coverage(
+    stack_uv, stack_tri, stack_poly
+)
+stack_elapsed = time.time() - start
+peak_after = (
+    resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource else 0
+)
+
+check(
+    abs(stack_cov - 1.0) < 1e-6 and stack_over == list(range(stacked_count)),
+    f"{stacked_count} stacked full-tile quads: full coverage and all overlapping "
+    f"polygons reported ({stack_elapsed:.2f}s)",
+)
+
+if resource is not None:
+    # Old list-accumulating rasterization used >3 GB here; fixed grid + chunk
+    # buffers should add well under 512 MB over the process high-water mark.
+    added_kb = peak_after - peak_before
+    check(
+        added_kb < 512 * 1024,
+        f"150 stacked quads peak RSS stays bounded (+{added_kb // 1024} MB)",
+    )
 
 print("ALL UV OVERLAP TESTS PASSED")

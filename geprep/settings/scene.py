@@ -355,6 +355,15 @@ class GEPREP_PG_settings(bpy.types.PropertyGroup):
         default=False,
     )
 
+    export_write_manifest: bpy.props.BoolProperty(
+        name="Write Manifest",
+        description=(
+            "Write geprep.manifest.json into the export folder with "
+            "paths and QC findings"
+        ),
+        default=False,
+    )
+
     export_results: bpy.props.CollectionProperty(
         type=GEPREP_PG_export_result,
         options={"SKIP_SAVE"},

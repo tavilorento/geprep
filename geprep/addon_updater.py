@@ -30,11 +30,14 @@ import traceback
 import platform
 import ssl
 import urllib.request
+import urllib.parse
+import urllib.error
 import urllib
 import os
 import json
 import zipfile
 import shutil
+import tempfile
 import threading
 import fnmatch
 import ntpath
@@ -48,12 +51,41 @@ import addon_utils
 
 __no_reg__ = True
 
+# Network and archive limits (read at call time so callers/tests can tune them).
+REQUEST_TIMEOUT = 30
+MAX_API_BYTES = 10 * 1024 * 1024
+MAX_ZIP_BYTES = 512 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+MAX_ZIP_MEMBERS = 10000
+
+_SENSITIVE_HEADERS = frozenset(
+    {"private-token", "authorization", "proxy-authorization"})
+
+
+def _url_origin(url):
+    """(scheme, host, port) triple used to detect cross-origin redirects."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return (scheme, (parts.hostname or "").lower(), port)
+
+
 class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Keep update requests on HTTPS, including redirects to release storage."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _require_https(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirect = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirect is not None and _url_origin(req.full_url) != _url_origin(newurl):
+            # Never forward credentials to another origin (or off HTTPS).
+            for mapping in (getattr(redirect, "headers", None),
+                            getattr(redirect, "unredirected_hdrs", None)):
+                if not mapping:
+                    continue
+                for key in list(mapping):
+                    if key.lower() in _SENSITIVE_HEADERS:
+                        del mapping[key]
+        return redirect
 
 
 def _require_https(url):
@@ -61,14 +93,15 @@ def _require_https(url):
         raise urllib.error.URLError("Updater requests require HTTPS")
 
 
-def _open_update_url(request):
+def _open_update_url(request, timeout=None):
     """Verify certificates and hostnames, never retry with verification off."""
     _require_https(request.full_url)
     context = ssl.create_default_context()
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=context),
         _HTTPSOnlyRedirectHandler())
-    return opener.open(request)
+    return opener.open(
+        request, timeout=REQUEST_TIMEOUT if timeout is None else timeout)
 
 
 def _validated_zip_members(archive, destination):
@@ -76,11 +109,21 @@ def _validated_zip_members(archive, destination):
     root = Path(destination).resolve()
     members = []
     seen = set()
+    infos = archive.infolist()
+    if len(infos) > MAX_ZIP_MEMBERS:
+        raise ValueError(
+            f"Update ZIP has too many members ({len(infos)} > {MAX_ZIP_MEMBERS})")
+    total_size = 0
     reserved = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     reserved.update(f"{prefix}{number}" for prefix in ("COM", "LPT")
                     for number in "123456789¹²³")
 
-    for info in archive.infolist():
+    for info in infos:
+        total_size += info.file_size
+        if total_size > MAX_UNCOMPRESSED_BYTES:
+            raise ValueError(
+                "Update ZIP uncompressed size exceeds limit "
+                f"({MAX_UNCOMPRESSED_BYTES} bytes)")
         name = info.orig_filename
         parts = name.rstrip("/").split("/")
         # ZIP paths use forward slashes on every platform. Reject Windows
@@ -124,6 +167,7 @@ def _validated_zip_members(archive, destination):
 def _extract_update_zip(source, destination, log):
     with zipfile.ZipFile(source, "r") as archive:
         members = _validated_zip_members(archive, destination)
+        written_total = 0
         for info, path in members:
             try:
                 if info.is_dir():
@@ -132,7 +176,16 @@ def _extract_update_zip(source, destination, log):
                 else:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(info) as incoming, path.open("wb") as outgoing:
-                        shutil.copyfileobj(incoming, outgoing)
+                        while True:
+                            chunk = incoming.read(1024 * 64)
+                            if not chunk:
+                                break
+                            written_total += len(chunk)
+                            if written_total > MAX_UNCOMPRESSED_BYTES:
+                                raise ValueError(
+                                    "Update ZIP uncompressed size exceeds limit "
+                                    f"({MAX_UNCOMPRESSED_BYTES} bytes)")
+                            outgoing.write(chunk)
                     log("Extract - create: " + str(path))
             except Exception as error:
                 error.add_note(f"Updater: failed to extract ZIP member {info.orig_filename!r}")
@@ -195,21 +248,32 @@ class SingletonUpdater:
         self._use_print_traces = True
         self._fake_install = False
         self._async_checking = False  # only true when async daemon started
+        self._async_updating = False
         self._update_ready = None
         self._update_link = None
         self._update_version = None
         self._source_zip = None
         self._check_thread = None
+        self._update_thread = None
         self._select_link = None
         self.skip_tag = None
 
         # Get data from the running blender module (addon).
-        self._addon = __package__.lower()
-        self._addon_package = __package__  # Must not change.
-        self._updater_path = os.path.join(
-            os.path.dirname(__file__), self._addon + "_updater")
-        self._addon_root = os.path.dirname(__file__)
+        self._addon = (__package__ or "addon").lower()
+        self._addon_package = __package__ or self._addon  # Must not change.
+        self._updater_path_explicit = False
+        self._updater_path = self._default_updater_path()
+        self._addon_root = os.path.dirname(os.path.abspath(__file__))
         self._json = dict()
+        self._json_loaded = False
+        self._json_lock = threading.RLock()
+        self._lock = threading.RLock()
+        self._check_callbacks = []
+        self._update_callbacks = []
+        self._update_result = None
+        self._cancel_async = False
+        self._timer_registered = False
+        self._timer_callback = self._poll_async
         self._error = None
         self._error_msg = None
         self._prefiltered_tag_count = 0
@@ -247,6 +311,17 @@ class SingletonUpdater:
     @addon.setter
     def addon(self, value):
         self._addon = str(value)
+        if not getattr(self, "_updater_path_explicit", True):
+            self._updater_path = self._default_updater_path()
+
+    def _default_updater_path(self):
+        """Store state/staging outside the add-on package, under user CONFIG."""
+        try:
+            config_root = bpy.utils.user_resource("CONFIG")
+        except Exception:
+            config_root = os.path.join(
+                tempfile.gettempdir(), "blender_addon_updater_config")
+        return os.path.join(config_root, self._addon + "_updater")
 
     @property
     def api_url(self):
@@ -403,9 +478,10 @@ class SingletonUpdater:
 
     @property
     def json(self):
-        if len(self._json) == 0:
-            self.set_updater_json()
-        return self._json
+        with self._json_lock:
+            if not self._json_loaded:
+                self.set_updater_json()
+            return self._json
 
     @property
     def latest_release(self):
@@ -501,7 +577,8 @@ class SingletonUpdater:
                 self.print_verbose("Error trying to staging path")
                 self.print_trace()
                 return
-        self._updater_path = value
+        self._updater_path = os.path.abspath(str(value))
+        self._updater_path_explicit = True
 
     @property
     def subfolder_path(self):
@@ -778,7 +855,7 @@ class SingletonUpdater:
 
         # Run the request.
         try:
-            result = _open_update_url(request)
+            result = _open_update_url(request, timeout=REQUEST_TIMEOUT)
         except urllib.error.HTTPError as e:
             if str(e.code) == "403":
                 self._error = "HTTP error (access denied)"
@@ -791,7 +868,7 @@ class SingletonUpdater:
             self.print_trace()
             self._update_ready = None
         except urllib.error.URLError as e:
-            reason = str(e.reason)
+            reason = str(getattr(e, "reason", e))
             if "TLSV1_ALERT" in reason or "SSL" in reason.upper():
                 self._error = "Connection rejected, download manually"
                 self._error_msg = reason
@@ -803,10 +880,34 @@ class SingletonUpdater:
             self.print_trace()
             self._update_ready = None
             return None
+        except (OSError, TimeoutError) as e:
+            self._error = "URL error, check internet connection"
+            self._error_msg = str(e)
+            print(self._error, self._error_msg)
+            self.print_trace()
+            self._update_ready = None
+            return None
         else:
-            result_string = result.read()
-            result.close()
-            return result_string.decode()
+            try:
+                data = result.read(MAX_API_BYTES + 1)
+            except OSError as e:
+                self._error = "URL error, check internet connection"
+                self._error_msg = str(e)
+                self._update_ready = None
+                return None
+            finally:
+                try:
+                    result.close()
+                except Exception:
+                    pass
+            if len(data) > MAX_API_BYTES:
+                self._error = "API response too large"
+                self._error_msg = (
+                    f"API response exceeded {MAX_API_BYTES} byte limit")
+                self._update_ready = None
+                print(self._error, self._error_msg)
+                return None
+            return data.decode()
 
     def get_api(self, url):
         """Result of all api calls, decoded into json format."""
@@ -817,7 +918,7 @@ class SingletonUpdater:
                 return json.JSONDecoder().decode(get)
             except Exception as e:
                 self._error = "API response has invalid JSON format"
-                self._error_msg = str(e.reason)
+                self._error_msg = str(e)
                 self._update_ready = None
                 print(self._error, self._error_msg)
                 self.print_trace()
@@ -875,9 +976,12 @@ class SingletonUpdater:
             request.add_header(
                 'User-Agent', "Python/" + str(platform.python_version()))
 
-            with _open_update_url(request) as response:
-                self.url_retrieve(response, self._source_zip)
+            with _open_update_url(request, timeout=REQUEST_TIMEOUT) as response:
+                self.url_retrieve(
+                    response, self._source_zip, max_bytes=MAX_ZIP_BYTES)
             # Add additional checks on file size being non-zero.
+            if os.path.getsize(self._source_zip) <= 0:
+                raise ValueError("Downloaded update zip is empty")
             self.print_verbose("Successfully downloaded update zip")
             return True
         except Exception as e:
@@ -916,53 +1020,65 @@ class SingletonUpdater:
                 self.print_trace()
 
         # Make a full addon copy, temporarily placed outside the addon folder.
+        patterns = ["*_updater", "*_updater_backup_temp"]
         if self._backup_ignore_patterns is not None:
-            try:
-                shutil.copytree(self._addon_root, tempdest,
-                                ignore=shutil.ignore_patterns(
-                                    *self._backup_ignore_patterns))
-            except:
-                print("Failed to create backup, still attempting update.")
-                self.print_trace()
-                return
-        else:
-            try:
-                shutil.copytree(self._addon_root, tempdest)
-            except:
-                print("Failed to create backup, still attempting update.")
-                self.print_trace()
-                return
-        shutil.move(tempdest, local)
+            patterns.extend(self._backup_ignore_patterns)
+        try:
+            shutil.copytree(self._addon_root, tempdest,
+                            ignore=shutil.ignore_patterns(*patterns))
+            shutil.move(tempdest, local)
+        except Exception:
+            print("Failed to create backup, still attempting update.")
+            self.print_trace()
+            shutil.rmtree(tempdest, ignore_errors=True)
+            return
 
         # Save the date for future reference.
         now = datetime.now()
-        self._json["backup_date"] = "{m}-{d}-{yr}".format(
-            m=now.strftime("%B"), d=now.day, yr=now.year)
+        with self._json_lock:
+            self.json  # ensure loaded
+            self._json["backup_date"] = "{m}-{d}-{yr}".format(
+                m=now.strftime("%B"), d=now.day, yr=now.year)
         self.save_updater_json()
 
     def restore_backup(self):
         """Restore the last backed up addon version, user initiated only"""
         self.print_verbose("Restoring backup, backing up current addon folder")
         backuploc = os.path.join(self._updater_path, "backup")
-        tempdest = os.path.join(
-            self._addon_root, os.pardir, self._addon + "_updater_backup_temp")
-        tempdest = os.path.abspath(tempdest)
+        if not os.path.isdir(backuploc):
+            self._error = "Restore failed"
+            self._error_msg = "No backup folder found to restore"
+            return False
 
-        # Move instead contents back in place, instead of copy.
-        shutil.move(backuploc, tempdest)
-        shutil.rmtree(self._addon_root)
-        os.rename(tempdest, self._addon_root)
+        tempdest = os.path.abspath(os.path.join(
+            os.path.dirname(self._addon_root),
+            self._addon + "_updater_backup_temp"))
+        shutil.rmtree(tempdest, ignore_errors=True)
+        try:
+            shutil.copytree(backuploc, tempdest)
+            self._atomic_swap_directory(tempdest, self._addon_root)
+        except Exception as error:
+            self._error = "Restore failed"
+            self._error_msg = str(error)
+            self.print_trace()
+            shutil.rmtree(tempdest, ignore_errors=True)
+            return False
+        finally:
+            shutil.rmtree(tempdest, ignore_errors=True)
 
-        self._json["backup_date"] = ""
-        self._json["just_restored"] = True
-        self._json["just_updated"] = True
+        with self._json_lock:
+            self.json  # ensure loaded
+            self._json["backup_date"] = ""
+            self._json["just_restored"] = True
+            self._json["just_updated"] = True
         self.save_updater_json()
 
         self.reload_addon()
+        return True
 
     def unpack_staged_zip(self, clean=False):
         """Unzip the downloaded file, and validate contents"""
-        if not os.path.isfile(self._source_zip):
+        if not self._source_zip or not os.path.isfile(self._source_zip):
             self.print_verbose("Error, update zip not found")
             self._error = "Install failed"
             self._error_msg = "Downloaded zip not found"
@@ -971,27 +1087,14 @@ class SingletonUpdater:
         # Clear the existing source folder in case previous files remain.
         outdir = os.path.join(self._updater_path, "source")
         try:
-            shutil.rmtree(outdir)
-            self.print_verbose("Source folder cleared")
-        except:
-            self.print_trace()
-
-        # Create parent directories if needed, would not be relevant unless
-        # installing addon into another location or via an addon manager.
-        try:
-            os.mkdir(outdir)
+            shutil.rmtree(outdir, ignore_errors=True)
+            os.makedirs(outdir, exist_ok=True)
         except Exception as err:
             print("Error occurred while making extract dir:")
             print(str(err))
             self.print_trace()
             self._error = "Install failed"
             self._error_msg = "Failed to make extract directory"
-            return -1
-
-        if not os.path.isdir(outdir):
-            print("Failed to create source directory")
-            self._error = "Install failed"
-            self._error_msg = "Failed to create extract directory"
             return -1
 
         self.print_verbose(
@@ -1040,134 +1143,190 @@ class SingletonUpdater:
                 self._error_msg = "No __init__ file found in new source"
                 return -1
 
-        # Merge code with the addon directory, using blender default behavior,
-        # plus any modifiers indicated by user (e.g. force remove/keep).
-        self.deep_merge_directory(self._addon_root, unpath, clean)
+        # Build a complete candidate outside the live package and swap atomically.
+        res = self.deep_merge_directory(self._addon_root, unpath, clean)
+        if res != 0:
+            self._error = self._error or "Install failed"
+            self._error_msg = self._error_msg or "Failed to merge update files"
+            return res if res < 0 else -res
 
-        # Now save the json state.
-        # Change to True to trigger the handler on other side if allowing
-        # reloading within same blender session.
-        self._json["just_updated"] = True
+        # Now save the json state (pure file I/O, safe off the main thread).
+        with self._json_lock:
+            self.json  # ensure loaded
+            self._json["just_updated"] = True
         self.save_updater_json()
-        self.reload_addon()
         self._update_ready = False
         return 0
 
-    def deep_merge_directory(self, base, merger, clean=False):
-        """Merge folder 'merger' into 'base' without deleting existing"""
-        if not os.path.exists(base):
-            self.print_verbose("Base path does not exist:" + str(base))
-            return -1
-        elif not os.path.exists(merger):
-            self.print_verbose("Merger path does not exist")
-            return -1
+    @staticmethod
+    def _norm_path(value):
+        return os.path.normcase(str(Path(value).resolve()))
 
-        # Path to be aware of and not overwrite/remove/etc.
-        staging_path = os.path.join(self._updater_path, "update_staging")
+    def _protected_merge_paths(self, base_p):
+        """Normalized paths that must never be deleted, pruned or merged away."""
+        protected = set()
+        for value in (self._updater_path,
+                      os.path.join(self._updater_path, "backup")):
+            if value:
+                protected.add(self._norm_path(value))
+        # Legacy locations inside the package folder.
+        if base_p.is_dir():
+            for name in os.listdir(base_p):
+                if name.endswith("_updater") or name == "backup":
+                    protected.add(self._norm_path(base_p / name))
+        return protected
 
-        # If clean install is enabled, clear existing files ahead of time
-        # note: will not delete the update.json, update folder, staging, or
-        # staging but will delete all other folders/files in addon directory.
-        error = None
-        if clean:
+    def _atomic_swap_directory(self, staged_dir, target_dir):
+        """Atomically replace target_dir with staged_dir, rolling back on error."""
+        target = os.path.abspath(target_dir)
+        parent = os.path.dirname(target)
+        work = tempfile.mkdtemp(prefix=".updater_swap_", dir=parent)
+        previous = os.path.join(work, "previous")
+        moved_old = False
+        try:
+            if os.path.exists(target):
+                os.rename(target, previous)
+                moved_old = True
             try:
-                # Implement clearing of all folders/files, except the updater
-                # folder and updater json.
-                # Careful, this deletes entire subdirectories recursively...
-                # Make sure that base is not a high level shared folder, but
-                # is dedicated just to the addon itself.
-                self.print_verbose(
-                    "clean=True, clearing addon folder to fresh install state")
+                os.rename(staged_dir, target)
+            except Exception:
+                if moved_old and not os.path.exists(target):
+                    os.rename(previous, target)
+                    moved_old = False
+                raise
+            if moved_old:
+                shutil.rmtree(previous, ignore_errors=True)
+                moved_old = False
+        finally:
+            if (moved_old and not os.path.exists(target)
+                    and os.path.exists(previous)):
+                try:
+                    os.rename(previous, target)
+                except OSError:
+                    pass
+            shutil.rmtree(work, ignore_errors=True)
 
-                # Remove root files and folders (except update folder).
-                files = [f for f in os.listdir(base)
-                         if os.path.isfile(os.path.join(base, f))]
-                folders = [f for f in os.listdir(base)
-                           if os.path.isdir(os.path.join(base, f))]
+    def deep_merge_directory(self, base, merger, clean=False):
+        """Stage merge into a sibling temp dir, then swap into base atomically.
 
-                for f in files:
-                    os.remove(os.path.join(base, f))
-                    self.print_verbose(
-                        "Clean removing file {}".format(os.path.join(base, f)))
-                for f in folders:
-                    if os.path.join(base, f) is self._updater_path:
-                        continue
-                    shutil.rmtree(os.path.join(base, f))
-                    self.print_verbose(
-                        "Clean removing folder and contents {}".format(
-                            os.path.join(base, f)))
+        Returns 0 on success and a non-zero code on any merge/swap failure,
+        leaving the previous addon untouched on failure.
+        """
+        base_p = Path(base).resolve()
+        merger_p = Path(merger).resolve()
+        merger_norm = self._norm_path(merger_p)
+        protected = self._protected_merge_paths(base_p)
+        protected.add(merger_norm)
 
-            except Exception as err:
-                error = "failed to create clean existing addon folder"
-                print(error, str(err))
-                self.print_trace()
+        if (not base_p.is_dir() or not merger_p.is_dir()
+                or merger_norm == self._norm_path(base_p)
+                or base_p == Path(base_p.anchor)):
+            self.print_verbose("Invalid base or merger path for merge")
+            return -1
 
-        # Walk through the base addon folder for rules on pre-removing
-        # but avoid removing/altering backup and updater file.
-        for path, dirs, files in os.walk(base):
-            # Prune ie skip updater folder.
-            dirs[:] = [d for d in dirs
-                       if os.path.join(path, d) not in [self._updater_path]]
-            for file in files:
-                for pattern in self.remove_pre_update_patterns:
-                    if fnmatch.filter([file], pattern):
-                        try:
-                            fl = os.path.join(path, file)
-                            os.remove(fl)
-                            self.print_verbose("Pre-removed file " + file)
-                        except OSError:
-                            print("Failed to pre-remove " + file)
-                            self.print_trace()
+        staging_path = os.path.join(self._updater_path, "update_staging")
+        staging_root = None
+        try:
+            staging_root = tempfile.mkdtemp(
+                prefix=f".{base_p.name}_merge_", dir=str(base_p.parent))
+            candidate = os.path.join(staging_root, "candidate")
 
-        # Walk through the temp addon sub folder for replacements
-        # this implements the overwrite rules, which apply after
-        # the above pre-removal rules. This also performs the
-        # actual file copying/replacements.
-        for path, dirs, files in os.walk(merger):
-            # Verify structure works to prune updater sub folder overwriting.
-            dirs[:] = [d for d in dirs
-                       if os.path.join(path, d) not in [self._updater_path]]
-            rel_path = os.path.relpath(path, merger)
-            dest_path = os.path.join(base, rel_path)
-            if not os.path.exists(dest_path):
-                os.makedirs(dest_path)
-            for file in files:
-                # Bring in additional logic around copying/replacing.
-                # Blender default: overwrite .py's, don't overwrite the rest.
-                dest_file = os.path.join(dest_path, file)
-                srcFile = os.path.join(path, file)
+            def ignore_protected(directory, names):
+                skipped = []
+                for name in names:
+                    full = Path(directory) / name
+                    if (self._norm_path(full) in protected
+                            or full.is_symlink()
+                            or (directory == str(base_p)
+                                and name.endswith("_updater"))):
+                        skipped.append(name)
+                return skipped
 
-                # Decide to replace if file already exists, and copy new over.
-                if os.path.isfile(dest_file):
-                    # Otherwise, check each file for overwrite pattern match.
-                    replaced = False
-                    for pattern in self._overwrite_patterns:
-                        if fnmatch.filter([file], pattern):
-                            replaced = True
-                            break
-                    if replaced:
-                        os.remove(dest_file)
-                        os.rename(srcFile, dest_file)
-                        self.print_verbose(
-                            "Overwrote file " + os.path.basename(dest_file))
-                    else:
+            if clean:
+                os.makedirs(candidate)
+            else:
+                shutil.copytree(base_p, candidate, ignore=ignore_protected)
+
+            # Pre-removal rules only touch the candidate, never live files.
+            for path, dirs, files in os.walk(candidate):
+                dirs[:] = [d for d in dirs
+                           if self._norm_path(Path(path, d)) not in protected
+                           and not d.endswith("_updater")]
+                for file in files:
+                    if any(fnmatch.filter([file], pattern)
+                           for pattern in self.remove_pre_update_patterns):
+                        os.remove(os.path.join(path, file))
+
+            # Copy (never move/delete) from the source merge directory.
+            for path, dirs, files in os.walk(merger_p):
+                dirs[:] = [d for d in dirs
+                           if self._norm_path(Path(path, d)) not in protected
+                           and not Path(path, d).is_symlink()]
+                rel_path = os.path.relpath(path, merger_p)
+                dest_dir = candidate if rel_path == "." else os.path.join(
+                    candidate, rel_path)
+                os.makedirs(dest_dir, exist_ok=True)
+                for file in files:
+                    src_file = os.path.join(path, file)
+                    dest_file = os.path.join(dest_dir, file)
+                    if os.path.isfile(dest_file) and not any(
+                            fnmatch.filter([file], pattern)
+                            for pattern in self._overwrite_patterns):
                         self.print_verbose(
                             "Pattern not matched to {}, not overwritten".format(
-                                os.path.basename(dest_file)))
-                else:
-                    # File did not previously exist, simply move it over.
-                    os.rename(srcFile, dest_file)
-                    self.print_verbose(
-                        "New file " + os.path.basename(dest_file))
+                                file))
+                        continue
+                    # Atomic per-file replace so a copy error never leaves a hole.
+                    fd, tmp_file = tempfile.mkstemp(dir=dest_dir, suffix=".tmp")
+                    os.close(fd)
+                    try:
+                        shutil.copyfile(src_file, tmp_file)
+                        os.replace(tmp_file, dest_file)
+                    finally:
+                        if os.path.exists(tmp_file):
+                            os.remove(tmp_file)
 
-        # now remove the temp staging folder and downloaded zip
-        try:
-            shutil.rmtree(staging_path)
-        except:
-            error = ("Error: Failed to remove existing staging directory, "
-                     "consider manually removing ") + staging_path
-            self.print_verbose(error)
+            if (os.path.isfile(os.path.join(str(base_p), "__init__.py"))
+                    and not os.path.isfile(
+                        os.path.join(candidate, "__init__.py"))):
+                raise RuntimeError("Merged candidate is missing __init__.py")
+
+            # If updater state / backup / merger live inside base, carry them
+            # into the swapped package at their exact relative paths so they
+            # are never deleted by clean=True.
+            base_resolved = base_p
+            carry_roots = []
+            for pres in (self._updater_path, merger_p):
+                pres_p = Path(pres).resolve()
+                if pres_p.is_dir() and base_resolved in pres_p.parents:
+                    if any(root in pres_p.parents for root in carry_roots):
+                        continue
+                    rel = pres_p.relative_to(base_resolved)
+                    dest_p = Path(candidate) / rel
+                    shutil.copytree(pres_p, str(dest_p), dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns("*.tmp"))
+                    carry_roots.append(pres_p)
+
+            # Swap the complete candidate in place with rollback to previous.
+            self._atomic_swap_directory(candidate, str(base_p))
+        except Exception as err:
+            self._error = "Merge failed"
+            self._error_msg = f"Failed to merge update: {err}"
+            print("deep_merge_directory error:", err)
             self.print_trace()
+            return -1
+        finally:
+            if staging_root is not None:
+                shutil.rmtree(staging_root, ignore_errors=True)
+            # Clean the downloaded zip's staging dir only when it is outside
+            # base and is not the source merge directory or protected path.
+            staging_norm = self._norm_path(staging_path)
+            if (staging_norm not in protected
+                    and self._norm_path(base_p) not in [
+                        os.path.normcase(str(p))
+                        for p in Path(staging_path).resolve().parents]):
+                shutil.rmtree(staging_path, ignore_errors=True)
+        return 0
 
     def reload_addon(self):
         # if post_update false, skip this function
@@ -1204,18 +1363,21 @@ class SingletonUpdater:
         self._error = None
         self._error_msg = None
 
-    def url_retrieve(self, url_file, filepath):
-        """Custom urlretrieve implementation"""
-        chunk = 1024 * 8
-        f = open(filepath, "wb")
-        while 1:
-            data = url_file.read(chunk)
-            if not data:
-                # print("done.")
-                break
-            f.write(data)
-            # print("Read %s bytes" % len(data))
-        f.close()
+    def url_retrieve(self, url_file, filepath, max_bytes=None):
+        """Bounded download to filepath using context-managed file I/O."""
+        limit = MAX_ZIP_BYTES if max_bytes is None else max_bytes
+        chunk = 1024 * 64
+        total = 0
+        with open(filepath, "wb") as f:
+            while True:
+                data = url_file.read(chunk)
+                if not data:
+                    break
+                total += len(data)
+                if limit is not None and total > limit:
+                    raise ValueError(
+                        f"Download exceeds maximum size of {limit} bytes")
+                f.write(data)
 
     def version_tuple_from_text(self, text):
         """Convert text into a tuple of numbers (int).
@@ -1247,19 +1409,22 @@ class SingletonUpdater:
         return tuple(segments)
 
     def check_for_update_async(self, callback=None):
-        """Called for running check in a background thread"""
-        is_ready = (
-            self._json is not None
-            and "update_ready" in self._json
-            and self._json["version_text"] != dict()
-            and self._json["update_ready"])
+        """Start a background-thread check; callback runs on main thread."""
+        with self._json_lock:
+            cached = self.json
+            version_text = cached.get("version_text") or {}
+            is_ready = (bool(cached.get("update_ready"))
+                        and isinstance(version_text, dict)
+                        and bool(version_text))
+            cached_link = version_text.get("link")
+            cached_version = version_text.get("version")
 
         if is_ready:
             self._update_ready = True
-            self._update_link = self._json["version_text"]["link"]
-            self._update_version = str(self._json["version_text"]["version"])
-            # Cached update.
-            callback(True)
+            self._update_link = cached_link
+            self._update_version = str(cached_version)
+            if callback:
+                callback(True)
             return
 
         # do the check
@@ -1338,7 +1503,9 @@ class SingletonUpdater:
         # Primary internet call, sets self._tags and self._tag_latest.
         self.get_tags()
 
-        self._json["last_check"] = str(datetime.now())
+        with self._json_lock:
+            self.json
+            self._json["last_check"] = str(datetime.now())
         self.save_updater_json()
 
         # Can be () or ('master') in addition to branches, and version tag.
@@ -1422,15 +1589,20 @@ class SingletonUpdater:
     def run_update(self, force=False, revert_tag=None, clean=False, callback=None):
         """Runs an install, update, or reversion of an addon from online source
 
+        Pure file/network work is safe on a worker thread; reload_addon is
+        deferred to the main thread (run_update_async completion timer).
+
         Arguments:
             force: Install assigned link, even if self.update_ready is False
             revert_tag: Version to install, if none uses detected update link
-            clean: not used, but in future could use to totally refresh addon
+            clean: Clear old files via an atomic clean install swap
             callback: used to run function on update completion
         """
-        self._json["update_ready"] = False
-        self._json["ignore"] = False  # clear ignore flag
-        self._json["version_text"] = dict()
+        with self._json_lock:
+            self.json  # ensure loaded
+            self._json["update_ready"] = False
+            self._json["ignore"] = False  # clear ignore flag
+            self._json["version_text"] = dict()
 
         if revert_tag is not None:
             self.set_tag(revert_tag)
@@ -1441,19 +1613,18 @@ class SingletonUpdater:
         self._error_msg = None
 
         self.print_verbose("Running update")
+        on_main_thread = threading.current_thread() is threading.main_thread()
 
         if self._fake_install:
-            # Change to True, to trigger the reload/"update installed" handler.
             self.print_verbose("fake_install=True")
-            self.print_verbose(
-                "Just reloading and running any handler triggers")
-            self._json["just_updated"] = True
+            with self._json_lock:
+                self._json["just_updated"] = True
             self.save_updater_json()
             if self._backup_current is True:
                 self.create_backup()
-            self.reload_addon()
+            if on_main_thread:
+                self.reload_addon()
             self._update_ready = False
-            res = True  # fake "success" zip download flag
 
         elif not force:
             if not self._update_ready:
@@ -1471,22 +1642,17 @@ class SingletonUpdater:
                              "Update stopped, update link unavailable")
                 return "Update stopped, update link unavailable"
 
-            if revert_tag is None:
-                self.print_verbose("Staging update")
-            else:
-                self.print_verbose("Staging install")
-
             res = self.stage_repository(self._update_link)
             if not res:
                 print("Error in staging repository: " + str(res))
-                if callback is not None:
-                    callback(self._addon_package, self._error_msg)
-                return self._error_msg
-            res = self.unpack_staged_zip(clean)
-            if res < 0:
                 if callback:
                     callback(self._addon_package, self._error_msg)
-                return res
+                return self._error_msg or "Failed to stage update"
+            res = self.unpack_staged_zip(clean)
+            if res != 0:
+                if callback:
+                    callback(self._addon_package, self._error_msg)
+                return res if res < 0 else -res
 
         else:
             if self._update_link is None:
@@ -1499,11 +1665,15 @@ class SingletonUpdater:
                 print("Error in staging repository: " + str(res))
                 if callback:
                     callback(self._addon_package, self._error_msg)
-                return self._error_msg
+                return self._error_msg or "Failed to stage update"
             res = self.unpack_staged_zip(clean)
-            if res < 0:
-                return res
-            # would need to compare against other versions held in tags
+            if res != 0:
+                if callback:
+                    callback(self._addon_package, self._error_msg)
+                return res if res < 0 else -res
+
+        if on_main_thread:
+            self.reload_addon()
 
         # run the front-end's callback if provided
         if callback:
@@ -1516,18 +1686,23 @@ class SingletonUpdater:
         if not self._check_interval_enabled:
             return True  # ie this exact feature is disabled
 
-        if "last_check" not in self._json or self._json["last_check"] == "":
+        with self._json_lock:
+            last_raw = self.json.get("last_check")
+
+        if not last_raw or not isinstance(last_raw, str):
             return True
 
-        now = datetime.now()
-        last_check = datetime.strptime(
-            self._json["last_check"], "%Y-%m-%d %H:%M:%S.%f")
-        offset = timedelta(
-            days=self._check_interval_days + 30 * self._check_interval_months,
-            hours=self._check_interval_hours,
-            minutes=self._check_interval_minutes)
+        try:
+            last_check = datetime.fromisoformat(last_raw)
+            now = datetime.now(tz=last_check.tzinfo)
+            offset = timedelta(
+                days=self._check_interval_days + 30 * self._check_interval_months,
+                hours=self._check_interval_hours,
+                minutes=self._check_interval_minutes)
+            delta = (now - offset) - last_check
+        except (ValueError, TypeError, OverflowError):
+            return True
 
-        delta = (now - offset) - last_check
         if delta.total_seconds() > 0:
             self.print_verbose("Time to check for updates!")
             return True
@@ -1540,109 +1715,257 @@ class SingletonUpdater:
 
         Will also rename old file paths to addon-specific path if found.
         """
-        json_path = os.path.join(
-            self._updater_path,
-            "{}_updater_status.json".format(self._addon_package))
-        old_json_path = os.path.join(self._updater_path, "updater_status.json")
+        with self._json_lock:
+            json_path = os.path.join(
+                self._updater_path,
+                "{}_updater_status.json".format(self._addon_package))
+            old_json_path = os.path.join(
+                self._updater_path, "updater_status.json")
 
-        # Rename old file if it exists.
-        try:
-            os.rename(old_json_path, json_path)
-        except FileNotFoundError:
-            pass
-        except Exception as err:
-            print("Other OS error occurred while trying to rename old JSON")
-            print(err)
-            self.print_trace()
-        return json_path
+            # Rename old file if it exists and target does not.
+            if not os.path.exists(json_path):
+                try:
+                    os.rename(old_json_path, json_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as err:
+                    print("Error renaming old updater JSON:", err)
+            return json_path
+
+    @staticmethod
+    def _default_json():
+        return {
+            "last_check": "",
+            "backup_date": "",
+            "update_ready": False,
+            "ignore": False,
+            "just_restored": False,
+            "just_updated": False,
+            "version_text": dict(),
+        }
 
     def set_updater_json(self):
-        """Load or initialize JSON dictionary data for updater state"""
-        if self._updater_path is None:
-            raise ValueError("updater_path is not defined")
-        elif not os.path.isdir(self._updater_path):
-            os.makedirs(self._updater_path)
+        """Load updater state once, merging over defaults and recovering errors."""
+        with self._json_lock:
+            if self._updater_path is None:
+                raise ValueError("updater_path is not defined")
+            makedirs_failed = False
+            try:
+                os.makedirs(self._updater_path, exist_ok=True)
+            except OSError:
+                makedirs_failed = True
 
-        jpath = self.get_json_path()
-        if os.path.isfile(jpath):
-            with open(jpath) as data_file:
-                self._json = json.load(data_file)
-                self.print_verbose("Read in JSON settings from file")
-        else:
-            self._json = {
-                "last_check": "",
-                "backup_date": "",
-                "update_ready": False,
-                "ignore": False,
-                "just_restored": False,
-                "just_updated": False,
-                "version_text": dict()
-            }
-            self.save_updater_json()
+            jpath = self.get_json_path()
+            loaded = None
+            corrupt = True
+            if makedirs_failed:
+                loaded = None
+            elif os.path.isfile(jpath):
+                try:
+                    with open(jpath, "r", encoding="utf-8") as data_file:
+                        loaded = json.load(data_file)
+                except (OSError, ValueError):
+                    corrupt = True
+                    loaded = None
+            else:
+                corrupt = True
+
+            merged = self._default_json()
+            if isinstance(loaded, dict):
+                merged.update(loaded)
+            if not isinstance(merged.get("version_text"), dict):
+                merged["version_text"] = dict()
+            if not isinstance(merged.get("last_check"), str):
+                merged["last_check"] = str(merged.get("last_check") or "")
+
+            self._json = merged
+            self._json_loaded = True
+            if corrupt:
+                self.save_updater_json()
+            self.print_verbose("Loaded updater JSON settings")
+            return self._json
 
     def save_updater_json(self):
-        """Trigger save of current json structure into file within addon"""
-        if self._update_ready:
-            if isinstance(self._update_version, tuple):
+        """Atomically save updater JSON state via temp file + os.replace."""
+        with self._json_lock:
+            if not self._json_loaded and not self._json:
+                try:
+                    self.set_updater_json()
+                except OSError:
+                    return False
+
+            version_text = self._json.get("version_text")
+            if not isinstance(version_text, dict):
+                version_text = dict()
+                self._json["version_text"] = version_text
+
+            if self._update_ready and isinstance(self._update_version, tuple):
                 self._json["update_ready"] = True
-                self._json["version_text"]["link"] = self._update_link
-                self._json["version_text"]["version"] = self._update_version
+                version_text["link"] = self._update_link
+                version_text["version"] = self._update_version
             else:
                 self._json["update_ready"] = False
-                self._json["version_text"] = dict()
-        else:
-            self._json["update_ready"] = False
-            self._json["version_text"] = dict()
+                version_text.clear()
 
-        jpath = self.get_json_path()
-        if not os.path.isdir(os.path.dirname(jpath)):
-            print("State error: Directory does not exist, cannot save json: ",
-                  os.path.basename(jpath))
-            return
-        try:
-            with open(jpath, 'w') as outf:
+            jpath = self.get_json_path()
+            directory = os.path.dirname(jpath)
+            tmp_path = None
+            try:
+                os.makedirs(directory, exist_ok=True)
                 data_out = json.dumps(self._json, indent=4)
-                outf.write(data_out)
-        except:
-            print("Failed to open/save data to json: ", jpath)
-            self.print_trace()
-        self.print_verbose("Wrote out updater JSON settings with content:")
-        self.print_verbose(str(self._json))
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=".updater_json_", suffix=".tmp", dir=directory)
+                with os.fdopen(fd, "w", encoding="utf-8") as outf:
+                    outf.write(data_out)
+                    outf.flush()
+                    os.fsync(outf.fileno())
+                os.replace(tmp_path, jpath)
+                tmp_path = None
+            except (OSError, TypeError, ValueError) as err:
+                print("Failed to save updater json: ", jpath, err)
+                self.print_trace()
+                return False
+            finally:
+                if tmp_path is not None and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+            self.print_verbose("Wrote out updater JSON settings")
+            return True
 
     def json_reset_postupdate(self):
-        self._json["just_updated"] = False
-        self._json["update_ready"] = False
-        self._json["version_text"] = dict()
+        with self._json_lock:
+            self.json
+            self._json["just_updated"] = False
+            self._json["update_ready"] = False
+            self._json["version_text"] = dict()
         self.save_updater_json()
 
     def json_reset_restore(self):
-        self._json["just_restored"] = False
-        self._json["update_ready"] = False
-        self._json["version_text"] = dict()
+        with self._json_lock:
+            self.json
+            self._json["just_restored"] = False
+            self._json["update_ready"] = False
+            self._json["version_text"] = dict()
         self.save_updater_json()
         self._update_ready = None  # Reset so you could check update again.
 
     def ignore_update(self):
-        self._json["ignore"] = True
+        with self._json_lock:
+            self.json
+            self._json["ignore"] = True
         self.save_updater_json()
 
     # -------------------------------------------------------------------------
-    # ASYNC related methods
+    # ASYNC related methods (worker threads never touch bpy; main-thread timer)
     # -------------------------------------------------------------------------
-    def start_async_check_update(self, now=False, callback=None):
-        """Start a background thread which will check for updates"""
-        if self._async_checking:
+    def _ensure_timer(self):
+        timers = getattr(getattr(bpy, "app", None), "timers", None)
+        if timers is None or self._timer_registered:
             return
-        self.print_verbose("Starting background checking thread")
-        check_thread = threading.Thread(target=self.async_check_update,
-                                        args=(now, callback,))
-        check_thread.daemon = True
-        self._check_thread = check_thread
+        try:
+            timers.register(
+                self._timer_callback, first_interval=0.1, persistent=True)
+        except TypeError:
+            try:
+                timers.register(self._timer_callback, first_interval=0.1)
+            except Exception:
+                return
+        except Exception:
+            return
+        self._timer_registered = True
+
+    def _cancel_timer(self):
+        timers = getattr(getattr(bpy, "app", None), "timers", None)
+        self._timer_registered = False
+        if timers is None:
+            return
+        try:
+            is_registered = getattr(timers, "is_registered", None)
+            if is_registered is None or is_registered(self._timer_callback):
+                timers.unregister(self._timer_callback)
+        except Exception:
+            pass
+
+    def _poll_async(self):
+        """Main-thread timer callback: dispatch plain-Python results only."""
+        check_cbs = []
+        update_cbs = []
+        check_ready = None
+        update_res = None
+        with self._lock:
+            if self._cancel_async:
+                self._timer_registered = False
+                return None
+            if not self._async_checking and self._check_callbacks:
+                check_cbs = list(self._check_callbacks)
+                self._check_callbacks.clear()
+                check_ready = self._update_ready
+            if not self._async_updating and self._update_callbacks:
+                update_cbs = list(self._update_callbacks)
+                self._update_callbacks.clear()
+                update_res = self._update_result
+
+        for cb in check_cbs:
+            try:
+                cb(check_ready)
+            except Exception:
+                traceback.print_exc()
+
+        if update_cbs:
+            rc, error_msg = update_res if update_res is not None else (-1, "Update failed")
+            if rc == 0:
+                try:
+                    self.reload_addon()
+                except Exception:
+                    traceback.print_exc()
+            for cb in update_cbs:
+                try:
+                    if rc == 0 and error_msg is None:
+                        cb(self._addon_package)
+                    else:
+                        cb(self._addon_package,
+                           error_msg or f"Update failed ({rc})")
+                except Exception:
+                    traceback.print_exc()
+
+        with self._lock:
+            keep_running = (not self._cancel_async and bool(
+                self._async_checking or self._async_updating
+                or self._check_callbacks or self._update_callbacks))
+            if not keep_running:
+                self._timer_registered = False
+        return 0.1 if keep_running else None
+
+    def start_async_check_update(self, now=False, callback=None):
+        """Start a background thread which checks for updates (no bpy calls)."""
+        with self._lock:
+            if callback is not None:
+                self._check_callbacks.append(callback)
+            if self._async_checking:
+                return
+            self._cancel_async = False
+            self._async_checking = True
+            self.print_verbose("Starting background checking thread")
+            check_thread = threading.Thread(
+                target=self.async_check_update, args=(now,), daemon=True)
+            self._check_thread = check_thread
+        # Register timer before starting the worker so no result is stranded.
+        self._ensure_timer()
         check_thread.start()
 
     def async_check_update(self, now, callback=None):
-        """Perform update check, run as target of background thread"""
-        self._async_checking = True
+        """Perform update check, run as target of background thread.
+
+        Never calls user callbacks or touches bpy directly: results are
+        delivered by the main-thread _poll_async timer.
+        """
+        if callback is not None:
+            with self._lock:
+                self._check_callbacks.append(callback)
+        with self._lock:
+            self._async_checking = True
         self.print_verbose("Checking for update now in background")
 
         try:
@@ -1651,38 +1974,89 @@ class SingletonUpdater:
             print("Checking for update error:")
             print(exception)
             self.print_trace()
-            if not self._error:
-                self._update_ready = False
-                self._update_version = None
-                self._update_link = None
-                self._error = "Error occurred"
-                self._error_msg = "Encountered an error while checking for updates"
+            with self._lock:
+                if not self._error:
+                    self._update_ready = False
+                    self._update_version = None
+                    self._update_link = None
+                    self._error = "Error occurred"
+                    self._error_msg = (
+                        "Encountered an error while checking for updates")
+        finally:
+            with self._lock:
+                self._async_checking = False
+                self._check_thread = None
 
-        self._async_checking = False
-        self._check_thread = None
+    def run_update_async(self, force=False, revert_tag=None, clean=False, callback=None):
+        """Download and install an update off the UI thread.
 
-        if callback:
-            self.print_verbose("Finished check update, doing callback")
-            callback(self._update_ready)
-        self.print_verbose("BG thread: Finished check update, no callback")
+        The callback (and any auto-reload) runs on the main thread timer as
+        callback(module_name[, error]), matching run_update's callback.
+        Returns True when started, False when an update is already running.
+        """
+        with self._lock:
+            if self._async_updating:
+                return False
+            self._cancel_async = False
+            self._async_updating = True
+            self._update_result = None
+            if callback is not None:
+                self._update_callbacks.append(callback)
+            thread = threading.Thread(
+                target=self._run_update_worker,
+                args=(force, revert_tag, clean), daemon=True)
+            self._update_thread = thread
+        self._ensure_timer()
+        thread.start()
+        return True
+
+    def _run_update_worker(self, force, revert_tag, clean):
+        try:
+            rc = self.run_update(force=force, revert_tag=revert_tag,
+                                 clean=clean, callback=None)
+        except Exception as error:
+            self.print_trace()
+            self._error = self._error or "Error trying to run update"
+            self._error_msg = str(error)
+            rc = -1
+
+        if rc == 0:
+            result = (0, None)
+        else:
+            code = rc if isinstance(rc, int) and rc != 0 else -1
+            msg = rc if isinstance(rc, str) and rc else (self._error_msg or str(rc))
+            result = (code, msg)
+        with self._lock:
+            self._update_result = result
+            self._async_updating = False
+            self._update_thread = None
 
     def stop_async_check_update(self):
-        """Method to give impression of stopping check for update.
+        """Drop pending check callbacks and clear async-checking flags."""
+        with self._lock:
+            self._check_callbacks.clear()
+            self._async_checking = False
+            self._error = None
+            self._error_msg = None
 
-        Currently does nothing but allows user to retry/stop blocking UI from
-        hitting a refresh button. This does not actually stop the thread, as it
-        will complete after the connection timeout regardless. If the thread
-        does complete with a successful response, this will be still displayed
-        on next UI refresh (ie no update, or update available).
+    def shutdown_async(self):
+        """Cancel the main-thread timer and detach async worker callbacks.
+
+        Safe to call from unregister() on the main thread. Worker threads are
+        daemon threads bounded by REQUEST_TIMEOUT and never touch bpy or call
+        callbacks once _cancel_async is set.
         """
-        if self._check_thread is not None:
-            self.print_verbose("Thread will end in normal course.")
-            # however, "There is no direct kill method on a thread object."
-            # better to let it run its course
-            # self._check_thread.stop()
-        self._async_checking = False
-        self._error = None
-        self._error_msg = None
+        self._cancel_timer()
+        with self._lock:
+            self._cancel_async = True
+            self._check_callbacks.clear()
+            self._update_callbacks.clear()
+            self._async_checking = False
+            self._async_updating = False
+        for thread in (self._check_thread, self._update_thread):
+            if (thread is not None and thread.is_alive()
+                    and thread is not threading.current_thread()):
+                thread.join(timeout=0.2)
 
 
 # -----------------------------------------------------------------------------

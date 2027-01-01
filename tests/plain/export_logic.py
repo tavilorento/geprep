@@ -11,6 +11,7 @@ import struct
 import sys
 import tempfile
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "geprep")
@@ -185,7 +186,11 @@ with tempfile.TemporaryDirectory() as folder:
     ex.publish_glb(temp, target, overwrite=False)
     check(open(target, "rb").read() == b"new" and os.path.exists(temp),
           "A new file is created from the finished export")
+    os.unlink(temp)
+    check(open(target, "rb").read() == b"new" and not os.path.exists(temp),
+          "Unlinking the temp hard link leaves the published file intact")
 
+    open(temp, "wb").write(b"new")
     open(target, "wb").write(b"old")
     check(raises(ex.publish_glb, "", temp, target, False)
           and open(target, "rb").read() == b"old",
@@ -310,12 +315,161 @@ try:
                       materials=True, tangents=False, overwrite=False)
     raise AssertionError("no error")
 except ex.ExportBlockedError as error:
-    check("window" in str(error), "No window raises the expected-refusal error")
+    check("at least one" in str(error),
+          "An empty export is refused before any window is needed")
 try:
-    ex.export_glb_job(SimpleNamespace(window=object()), [fake_object(type="CURVE")], "x.glb",
+    ex.export_glb_job(SimpleNamespace(window=None), [fake_object(type="CURVE")], "x.glb",
                       "SEPARATE", 1.0, materials=True, tangents=False, overwrite=False)
     raise AssertionError("no error")
 except ex.ExportBlockedError as error:
-    check("not a mesh" in str(error), "A blocked object raises the expected-refusal error")
+    check("not a mesh" in str(error),
+          "A blocked object raises the expected-refusal error without a window")
+
+# ---------------------------------------------------- batch output folders
+normal = ex.plan_batch_folders([Path("crate.glb"), Path("crate.blend")])
+check(
+    normal[Path("crate.glb")] == Path("crate_glb")
+    and normal[Path("crate.blend")] == Path("crate_blend"),
+    "Normal batch folders keep the <stem>_<format> layout",
+)
+
+case_inputs = [Path("asset.glb"), Path("asset.GLB")]
+forward = ex.plan_batch_folders(case_inputs)
+reverse = ex.plan_batch_folders(list(reversed(case_inputs)))
+case_folders = list(forward.values())
+check(
+    forward == reverse
+    and len({p.as_posix().casefold() for p in case_folders}) == 2,
+    "asset.glb and asset.GLB get distinct deterministic folders regardless of input order",
+)
+
+stem_case = ex.plan_batch_folders([Path("Crate.glb"), Path("crate.glb")])
+check(
+    len({p.as_posix().casefold() for p in stem_case.values()}) == 2,
+    "Case-only stem differences get distinct case-insensitive output folders",
+)
+
+nested = ex.plan_batch_folders([Path("Sub/a.glb"), Path("sub/a.glb")])
+check(
+    len({p.as_posix().casefold() for p in nested.values()}) == 2,
+    "Case-only parent folder differences also stay unique",
+)
+
+# ---------------------------------------------------- atomic publish modes
+import errno
+import stat as _stat
+
+with tempfile.TemporaryDirectory() as folder:
+    target = os.path.join(folder, "out.glb")
+    temp = os.path.join(folder, "t.glb")
+
+    def make_temp(content=b"glb-bytes"):
+        with open(temp, "wb") as handle:
+            handle.write(content)
+        return temp
+
+    old_umask = os.umask(0o022)
+    try:
+        make_temp(b"first")
+        ex.publish_glb(temp, target, overwrite=True)
+        check(
+            _stat.S_IMODE(os.stat(target).st_mode) == 0o644
+            and not os.path.exists(temp),
+            "publish_glb overwrite=True writes normal umask 0644 instead of 0600",
+        )
+
+        make_temp(b"second")
+        # umask restored below; mode checks continue outside the block.
+    finally:
+        os.umask(old_umask)
+
+    # Existing regular target mode is preserved on overwrite.
+    os.chmod(target, 0o640)
+    make_temp(b"third")
+    ex.publish_glb(temp, target, overwrite=True)
+    check(
+        _stat.S_IMODE(os.stat(target).st_mode) == 0o640
+        and open(target, "rb").read() == b"third",
+        "publish_glb preserves an existing target's permissions",
+    )
+
+    # Hard-link exclusive publish leaves a normal umask file and keeps temp for caller.
+    if os.path.exists(target):
+        os.unlink(target)
+    old_umask = os.umask(0o022)
+    try:
+        make_temp(b"linked")
+        ex.publish_glb(temp, target, overwrite=False)
+    finally:
+        os.umask(old_umask)
+    check(
+        _stat.S_IMODE(os.stat(target).st_mode) == 0o644
+        and os.path.exists(temp),
+        "Hard-link publish creates target with umask 0644 and keeps temp",
+    )
+    os.unlink(temp)
+
+    # Filesystem without hard links falls back cleanly to exclusive copy.
+    real_link = ex.os.link
+
+    def no_hardlinks(src, dst):
+        raise OSError(errno.ENOTSUP, "hard links unsupported")
+
+    ex.os.link = no_hardlinks
+    try:
+        if os.path.exists(target):
+            os.unlink(target)
+        make_temp(b"fallback")
+        ex.publish_glb(temp, target, overwrite=False)
+        check(
+            open(target, "rb").read() == b"fallback" and os.path.exists(temp),
+            "Hard-link unsupported filesystem falls back to exclusive copy",
+        )
+    finally:
+        ex.os.link = real_link
+
+    # Cleanup unlink failure never masks the real replace failure.
+    real_replace = ex.os.replace
+    real_unlink = ex.os.unlink
+
+    def broken_replace(src, dst):
+        raise RuntimeError("injected replace failure")
+
+    def broken_unlink(path):
+        raise PermissionError("injected cleanup lock")
+
+    good_glb = os.path.join(folder, "rewrite.glb")
+    open(good_glb, "wb").write(make_glb(document))
+    ex.os.replace = broken_replace
+    ex.os.unlink = broken_unlink
+    try:
+        prepare_raised = None
+        try:
+            ex.prepare_glb_names(good_glb, names)
+        except Exception as error:
+            prepare_raised = error
+        check(
+            isinstance(prepare_raised, RuntimeError)
+            and "injected replace failure" in str(prepare_raised),
+            "Temp cleanup PermissionError is suppressed and original error surfaces",
+        )
+    finally:
+        ex.os.replace = real_replace
+        ex.os.unlink = real_unlink
+
+# ---------------------------------------------------- filename stem edges
+check(ex.glb_file_stem("foo .") == "foo" and ex.glb_file_stem("foo. ") == "foo",
+      "Trailing spaces and dots are both stripped from GLB stems")
+check(
+    ex.glb_file_stem("CONIN$") == "_CONIN$"
+    and ex.glb_file_stem("conout$.bin") == "_conout$.bin"
+    and ex.glb_file_stem("CONOUT$") == "_CONOUT$",
+    "CONIN$ and CONOUT$ reserved names get a prefix",
+)
+long_dot = ex.glb_file_stem("a" * 179 + ".bbbb")
+check(
+    long_dot == "a" * 179 and len(long_dot.encode("utf-8")) <= 180,
+    "Truncation to 180 bytes also strips a trailing dot left at the boundary",
+)
 
 print("ALL EXPORT LOGIC TESTS PASSED")

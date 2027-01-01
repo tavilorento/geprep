@@ -2,6 +2,19 @@ import re
 
 
 _NUMERIC_SUFFIX = re.compile(r"\.\d{3,}$")
+MAX_NAME_BYTES = 255
+
+
+def truncate_name_bytes(text: str, max_bytes: int = MAX_NAME_BYTES) -> str:
+    """Truncate text on a UTF-8 codepoint boundary to at most max_bytes."""
+    if max_bytes <= 0:
+        return ""
+
+    raw = str(text).encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def validate_name(name: str) -> str:
@@ -47,7 +60,9 @@ def reserve_name(
     *,
     add_suffix: bool = True,
 ) -> str | None:
-    """Reserve an unused name, or return None when numbering is disabled."""
+    """Reserve an unused name within Blender's 255-byte ID limit, or None."""
+    requested = truncate_name_bytes(requested, MAX_NAME_BYTES)
+
     if requested not in reserved:
         reserved.add(requested)
         return requested
@@ -59,7 +74,9 @@ def reserve_name(
     number = 1
 
     while True:
-        candidate = f"{stem}.{number:03d}"
+        suffix = f".{number:03d}"
+        budget = MAX_NAME_BYTES - len(suffix.encode("utf-8"))
+        candidate = f"{truncate_name_bytes(stem, budget)}{suffix}"
 
         if candidate not in reserved:
             reserved.add(candidate)

@@ -1,10 +1,6 @@
 import bpy
 
 
-class GEPREP_PG_prepare_selection(bpy.types.PropertyGroup):
-    object_ref: bpy.props.PointerProperty(type=bpy.types.Object)
-
-
 class GEPREP_PG_prepare_item(bpy.types.PropertyGroup):
     source: bpy.props.PointerProperty(type=bpy.types.Object)
     duplicate: bpy.props.PointerProperty(type=bpy.types.Object)
@@ -17,8 +13,6 @@ class GEPREP_PG_prepare_item(bpy.types.PropertyGroup):
 
 class GEPREP_PG_prepare_batch(bpy.types.PropertyGroup):
     entries: bpy.props.CollectionProperty(type=GEPREP_PG_prepare_item)
-    selection: bpy.props.CollectionProperty(type=GEPREP_PG_prepare_selection)
-    original_active: bpy.props.PointerProperty(type=bpy.types.Object)
     view_layer: bpy.props.StringProperty()
 
 

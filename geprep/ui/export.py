@@ -80,6 +80,7 @@ class GEPREP_PT_export(bpy.types.Panel):
         box.prop(settings, "export_materials")
         box.prop(settings, "export_tangents")
         box.prop(settings, "export_overwrite")
+        box.prop(settings, "export_write_manifest")
 
         draw_action_button(
             box,

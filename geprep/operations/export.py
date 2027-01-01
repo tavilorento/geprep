@@ -7,16 +7,22 @@ differently from the originals, so the names are written back into the
 finished file.
 """
 
+import contextlib
+import errno
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import stat
 import struct
 import tempfile
+from pathlib import Path
 
 import bpy
 from mathutils import Matrix
+
 
 class ExportBlockedError(ValueError):
     """The export was refused for a reason the user can fix.
@@ -47,7 +53,7 @@ GLB_JSON_CHUNK = 0x4E4F534A
 MAX_STEM_BYTES = 180
 MAX_NOTES = 3
 
-_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{prefix}{index}"
     for prefix in ("COM", "LPT")
     for index in range(1, 10)
@@ -57,7 +63,7 @@ _RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
 def glb_file_stem(name):
     """Remove characters that cannot be used in filenames."""
     name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", name)
-    name = name.strip().rstrip(".") or "Assets"
+    name = name.strip().rstrip(" .") or "Assets"
 
     if name.split(".")[0].upper() in _RESERVED_NAMES:
         name = "_" + name
@@ -65,7 +71,7 @@ def glb_file_stem(name):
     while len(name.encode("utf-8")) > MAX_STEM_BYTES:
         name = name[:-1]
 
-    return name
+    return name.rstrip(" .") or "Assets"
 
 
 def default_glb_name():
@@ -79,6 +85,61 @@ def default_glb_name():
 def check_export_mode(mode):
     if mode not in {key for key, _, _ in EXPORT_MODES}:
         raise ValueError(f"Unknown export mode: {mode}")
+
+
+def plan_batch_folders(relative_paths):
+    """Map relative input file Paths to unique relative batch output folders.
+
+    Normal names keep the `<stem>_<format>` layout. Any case-insensitive
+    collisions (such as `asset.glb` and `asset.GLB`, or `Crate`/`crate` on
+    a case-insensitive filesystem) get a deterministic short hash of the
+    relative input path, and the result is independent of input order.
+    """
+    inputs = sorted(
+        {Path(path) for path in relative_paths},
+        key=lambda path: (path.as_posix().casefold(), path.as_posix()),
+    )
+    bases = {}
+    groups = {}
+
+    for rel in inputs:
+        kind = rel.suffix.casefold().lstrip(".")
+        base = f"{rel.stem}_{kind}"
+        parent_key = rel.parent.as_posix().casefold()
+        key = (parent_key, base.casefold())
+        bases[rel] = (rel.parent, base)
+        groups.setdefault(key, []).append(rel)
+
+    candidates = {}
+    for _key, members in groups.items():
+        for rel in members:
+            parent, base = bases[rel]
+            if len(members) > 1:
+                digest = hashlib.sha256(
+                    rel.as_posix().encode("utf-8")
+                ).hexdigest()[:8]
+                name = f"{base}_{digest}"
+            else:
+                name = base
+            candidates[rel] = parent / name
+
+    planned = {}
+    used = set()
+
+    for rel in sorted(inputs, key=lambda path: (path.as_posix().casefold(), path.as_posix())):
+        candidate = candidates[rel]
+        name = candidate.name
+        index = 2
+
+        while candidate.as_posix().casefold() in used:
+            candidate = candidate.with_name(f"{name}_{index}")
+            index += 1
+
+        used.add(candidate.as_posix().casefold())
+        planned[rel] = candidate
+
+    assert len(used) == len(inputs), "Batch output folder collision"
+    return planned
 
 
 def plan_glb_files(objects, folder, mode, name):
@@ -226,29 +287,72 @@ def prepare_glb_names(path, names):
 
     finally:
         if replacement is not None:
-            os.unlink(replacement)
+            with contextlib.suppress(OSError):
+                os.unlink(replacement)
+
+
+_NO_HARDLINK_ERRNOS = {
+    errno.EPERM,
+    errno.ENOTSUP,
+    errno.EOPNOTSUPP,
+    errno.ENOSYS,
+    errno.EXDEV,
+}
+
+
+def _umask_default_mode():
+    current_umask = os.umask(0)
+    os.umask(current_umask)
+    return 0o666 & ~current_umask
+
+
+def _publish_mode(destination):
+    try:
+        info = os.lstat(destination)
+    except OSError:
+        return _umask_default_mode()
+
+    if stat.S_ISREG(info.st_mode):
+        return stat.S_IMODE(info.st_mode)
+
+    return _umask_default_mode()
 
 
 def publish_glb(temporary, destination, overwrite):
     """Save the finished export. Replace an existing file only when allowed.
 
-    Without `overwrite` the file is created exclusively, so an existing
-    file is never replaced even if it appears while exporting.
+    Without `overwrite` the file is published atomically via a hard link
+    (never replacing an existing file). Permissions match the umask or an
+    existing regular target instead of NamedTemporaryFile's 0600.
     """
+    os.chmod(temporary, _publish_mode(destination))
+
     if overwrite:
         os.replace(temporary, destination)
         return
 
+    try:
+        os.link(temporary, destination)
+        return
+    except FileExistsError:
+        raise
+    except OSError as error:
+        if error.errno not in _NO_HARDLINK_ERRNOS:
+            raise
+
+    # Filesystem without hard-link support: exclusive copy (never overwrites).
     created = False
 
     try:
-        with open(temporary, "rb") as source:
-            with open(destination, "xb") as output:
-                created = True
-                shutil.copyfileobj(source, output)
+        with open(temporary, "rb") as source, open(destination, "xb") as output:
+            created = True
+            shutil.copyfileobj(source, output)
+
+        os.chmod(destination, _umask_default_mode())
     except Exception:
         if created:
-            os.unlink(destination)
+            with contextlib.suppress(OSError):
+                os.unlink(destination)
 
         raise
 
@@ -431,11 +535,13 @@ def export_glb_job(
     tangents,
     overwrite,
 ):
-    """Export temporary copies, then return to the original scene."""
+    """Export temporary copies without changing the active scene."""
     check_export_mode(mode)
 
-    if context.window is None:
-        raise ExportBlockedError("Open a Blender window before exporting")
+    objects = list(objects)
+
+    if not objects:
+        raise ExportBlockedError("Select at least one mesh to export")
 
     for obj in objects:
         blocker = export_blocker(obj)
@@ -443,8 +549,6 @@ def export_glb_job(
         if blocker:
             raise ExportBlockedError(blocker)
 
-    original_scene = context.window.scene
-    original_layer = context.window.view_layer
     matrices = [
         (obj, Matrix.Scale(unit_scale, 4) @ obj.matrix_world.copy())
         for obj in objects
@@ -484,9 +588,7 @@ def export_glb_job(
             scene.collection.objects.link(duplicate)
             names[duplicate.name] = source.name
 
-        context.window.scene = scene
-        context.window.view_layer = scene.view_layers[0]
-        layer = context.window.view_layer
+        layer = scene.view_layers[0]
         layer.update()
 
         for duplicate in duplicates:
@@ -494,6 +596,7 @@ def export_glb_job(
             duplicate.select_set(True, view_layer=layer)
 
         layer.objects.active = duplicates[0]
+        layer.update()
 
         with tempfile.NamedTemporaryFile(
             dir=os.path.dirname(destination),
@@ -503,13 +606,20 @@ def export_glb_job(
         ) as file:
             temporary = file.name
 
-        result = bpy.ops.export_scene.gltf(
-            **gltf_export_arguments(
-                temporary,
-                materials=materials,
-                tangents=tangents,
+        with context.temp_override(
+            scene=scene,
+            view_layer=layer,
+            active_object=duplicates[0],
+            selected_objects=duplicates,
+            selected_editable_objects=duplicates,
+        ):
+            result = bpy.ops.export_scene.gltf(
+                **gltf_export_arguments(
+                    temporary,
+                    materials=materials,
+                    tangents=tangents,
+                )
             )
-        )
 
         if "FINISHED" not in result:
             raise RuntimeError("Blender didn't finish the GLB export")
@@ -521,14 +631,12 @@ def export_glb_job(
         return size
 
     finally:
-        context.window.scene = original_scene
-        context.window.view_layer = original_layer
-
         for duplicate in reversed(duplicates):
             bpy.data.objects.remove(duplicate, do_unlink=True)
 
         if scene is not None:
             bpy.data.scenes.remove(scene)
 
-        if temporary is not None and os.path.exists(temporary):
-            os.unlink(temporary)
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
